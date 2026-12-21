@@ -25,7 +25,7 @@ from backtest import engine as eng  # noqa: E402
 from backtest.dataset import load_dataset  # noqa: E402
 from backtest.dsl import parse_strategy  # noqa: E402
 from backtest.engine import RunConfig, run_backtest  # noqa: E402
-from backtest.evaluator import EvalContext, evaluate  # noqa: E402
+from backtest.evaluator import EvalContext, FundingRecord, evaluate  # noqa: E402
 from test_research_dataset import HOUR, META, START, FixtureReader, bar, parameters, rate, write_bundle  # noqa: E402
 
 NO_RESULT, EXPLORATORY, REJECTED = eng.VERDICT_NO_RESULT, eng.VERDICT_EXPLORATORY, eng.VERDICT_REJECTED
@@ -302,6 +302,28 @@ class FailClosedTest(unittest.TestCase):
         offset_zero = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "0"}]})
         self.assertEqual(run_backtest(offset_zero, self.data, cfg(8)).verdict, NO_RESULT)  # offset 0 still reads funding
 
+    def test_funding_cross_needs_the_previous_decision_funding_too(self):
+        cross = doc(entry_long={"cross_above": [{"funding_rate": {"offset": 0}}, {"const": "0"}]})
+        funded = load(self.rows, funding_hours=8)
+        # first scoring decision is bar 1 (START + 2h); the previous decision is bar 0 (START + 1h).
+        # A record at START + 90min is visible to the first decision but not to the previous one.
+        late = dataclasses.replace(funded, funding=(eng.FundingRecord(START + HOUR + HOUR // 2, D("0.0001")),))
+        result = run_backtest(cross, late, cfg(8, start=2))
+        self.assertEqual(result.verdict, NO_RESULT)
+        self.assertEqual(result.decisions, 0)
+        self.assertIn("previous decision", result.reasons[0])
+        # the same record one half hour earlier is visible to both decisions: the run proceeds
+        early = dataclasses.replace(funded, funding=(eng.FundingRecord(START + HOUR // 2, D("0.0001")),))
+        ok = run_backtest(cross, early, cfg(8, start=2))
+        self.assertNotIn("previous decision", " ".join(ok.reasons))
+        self.assertGreater(ok.decisions, 0)
+        # a funding read that is not under a cross keeps the plain rule and does not demand the previous record
+        plain = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "0"}]})
+        self.assertGreater(run_backtest(plain, late, cfg(8, start=2)).decisions, 0)
+        # reached through a named expression, the cross rule still applies
+        named = doc(entry_long={"ref": "x"}, define={"x": {"cross_below": [{"funding_rate": {"offset": 0}}, {"const": "1"}]}})
+        self.assertEqual(run_backtest(named, late, cfg(8, start=2)).verdict, NO_RESULT)
+
     def test_arithmetic_or_evaluator_failure_fails_closed(self):
         with patch.object(eng, "evaluate", side_effect=eng.EvalError("x", "boom")):
             result = run_backtest(self.spec, self.data, cfg(8))
@@ -418,6 +440,17 @@ class DeterminismAndImmutabilityTest(unittest.TestCase):
         self.assertLess(costly.metric("realised_net_pnl"), base.metric("realised_net_pnl"))
         other = run_backtest(doc(entry_long=ALWAYS), data, cfg(120))
         self.assertNotEqual(base.strategy_sha256, other.strategy_sha256)
+
+    def test_config_hash_covers_full_decimals_beyond_the_display_truncation(self):
+        data = load(self.rows)
+        prefix = "10." + "0" * 80  # str() is longer than the 80 character display limit
+        first = dataclasses.replace(cfg(120), taker_fee_bps=D(prefix + "1"))
+        second = dataclasses.replace(cfg(120), taker_fee_bps=D(prefix + "2"))
+        self.assertEqual(eng._shown(first.taker_fee_bps), eng._shown(second.taker_fee_bps))  # display collides
+        a, b = run_backtest(self.spec, data, first), run_backtest(self.spec, data, second)
+        self.assertIsNotNone(a.config_sha256)
+        self.assertNotEqual(a.config_sha256, b.config_sha256)
+        self.assertTrue(dict(a.config)["taker_fee_bps"].endswith("..."))
 
 
 class VerdictAndEvidenceTest(unittest.TestCase):

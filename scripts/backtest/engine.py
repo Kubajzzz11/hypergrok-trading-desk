@@ -232,28 +232,36 @@ def _shown(value) -> str:
 # ---- Strategy inspection ------------------------------------------------------------
 
 
-def _max_funding_offset(spec: StrategySpec) -> Optional[int]:
-    """Largest funding_rate offset reachable from a root (through refs), or None if unused."""
+def _funding_needs(spec: StrategySpec) -> Tuple[Optional[int], Optional[int]]:
+    """(largest funding_rate offset, largest offset read under a cross) reachable from a root.
+
+    The evaluator also evaluates both operands of cross_above / cross_below at the previous
+    decision, so an offset read under a cross needs its records at the previous decision too.
+    """
     defs: Dict[str, Node] = dict(spec.definitions)
     seen = set()
-    best: List[Optional[int]] = [None]
+    best: List[Optional[int]] = [None, None]
 
-    def walk(node: Node) -> None:
-        if id(node) in seen:
+    def walk(node: Node, under_cross: bool) -> None:
+        key = (id(node), under_cross)
+        if key in seen:
             return
-        seen.add(id(node))
+        seen.add(key)
         if node.op == "funding_rate":
             offset = dict(node.params)["offset"]
             best[0] = offset if best[0] is None else max(best[0], offset)
+            if under_cross:
+                best[1] = offset if best[1] is None else max(best[1], offset)
         if node.op == "ref":
-            walk(defs[dict(node.params)["name"]])
+            walk(defs[dict(node.params)["name"]], under_cross)
+        crossing = under_cross or node.op in ("cross_above", "cross_below")
         for child in node.operands:
-            walk(child)
+            walk(child, crossing)
 
     for root in (spec.entry_long, spec.entry_short, spec.exit):
         if root is not None:
-            walk(root)
-    return best[0]
+            walk(root, False)
+    return best[0], best[1]
 
 
 def _dataset_problems(dataset) -> List[str]:
@@ -340,7 +348,7 @@ class _Sim:
         self.times = tuple(r.time_ms for r in self.funding)
         self.fee = _div(config.taker_fee_bps, _TEN_THOUSAND)
         self.slip = _div(config.slippage_bps, _TEN_THOUSAND)
-        self.max_funding_offset = _max_funding_offset(spec)
+        self.max_funding_offset, self.max_cross_funding_offset = _funding_needs(spec)
         self.cash = config.initial_equity
         self.pos: Optional[_Position] = None
         self.pending: Optional[_Pending] = None
@@ -388,6 +396,11 @@ class _Sim:
             available = bisect_left(self.times, self.decision_time(first))
             if available < needed:
                 raise ValueError(f"the strategy reads funding_rate at offset {self.max_funding_offset} but only {available} funding records precede the first decision (need {needed}, no zero-fill)")
+        if self.max_cross_funding_offset is not None:
+            needed = self.max_cross_funding_offset + 1
+            available = bisect_left(self.times, self.decision_time(first - 1))
+            if available < needed:
+                raise ValueError(f"the strategy compares funding_rate at offset {self.max_cross_funding_offset} in a cross, which also reads the previous decision, but only {available} funding records precede it (need {needed}, no zero-fill)")
         return first, last
 
     # -- evaluator access
@@ -606,12 +619,13 @@ def _result(*, verdict, reasons, spec=None, dataset=None, config=None, sim=None)
     cfg_pairs: Tuple[Tuple[str, str], ...] = ()
     cfg_hash = None
     if isinstance(config, RunConfig):
-        cfg_pairs = tuple((name, _shown(value)) for name, value in (
+        full_pairs = tuple((name, str(value)) for name, value in (
             ("initial_equity", config.initial_equity), ("taker_fee_bps", config.taker_fee_bps),
             ("slippage_bps", config.slippage_bps), ("score_start_ms", config.score_start_ms),
             ("score_end_ms", config.score_end_ms)))
+        cfg_pairs = tuple((name, _shown(text)) for name, text in full_pairs)  # display only; may be shortened
         if not _config_problems(config):
-            cfg_hash = _sha256(json.dumps(cfg_pairs, separators=(",", ":")))
+            cfg_hash = _sha256(json.dumps(full_pairs, separators=(",", ":")))  # complete values, never shortened
     name = content = spec_hash = None
     if isinstance(spec, StrategySpec):
         name = spec.name
