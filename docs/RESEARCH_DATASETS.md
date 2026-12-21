@@ -64,6 +64,10 @@ An internally consistent incomplete bundle remains incomplete after verification
 
 Hashes and replay verify **internal consistency**, not independent provenance. Someone able to rewrite all files can manufacture a consistent bundle. Preserve the manifest's hash in a separate run record if later accidental changes need to be detectable, and keep source trust separate from local integrity.
 
+## Offline loader for backtests
+
+`scripts/backtest/dataset.py` (`load_dataset(directory)`) turns a bundle into the Stage 1 evaluator's immutable bars and funding records. It reuses the offline verifier in `scripts/dataset_core.py`, makes no network call, and accepts only a verified bundle whose result is `complete`; anything else fails with the offending field or path and is never cropped or filled. Bar times are the candle `T`, funding times are the actual `time`, and decimals stay exact. See [Stage 1 decisions](STAGE1_DECISIONS.md#10-dataset-loader-implemented). Loading proves local consistency only and is not a Risk PASS or trade approval.
+
 ## Analyst to Strategist handoff
 
 The Market Analyst supplies the bundle directory, manifest hash, requested range, canonical market, source/network, collection times, coverage result, gap ranges and offline verification result. In the strategy folder's `data.md`, the Strategist records those details before using the CSVs. Each run cites that same immutable bundle and its verification result.
