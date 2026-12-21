@@ -54,12 +54,12 @@ Planned rule (recommendation recorded here as design intent):
 - `funding_rate` at offset `k` is the `k`-th most recent funding record whose actual `time` is strictly earlier than the decision time. The decision time is `T + 1` of the bar being decided. `k=0` is the latest such record. A record timestamped exactly at `T + 1` is not treated as observable for that decision; it becomes eligible only for a later decision.
 - The offset counts funding **records**, not bars. On a 1h interval one record is roughly one bar. On a 4h interval, `k=1` is about one hour back, not four. A strategy author must not assume bar alignment.
 - The 200 limit in section 4 bounds `k` for funding records as well. 200 records is about 8.3 days, regardless of bar interval.
-- A record outside the bundle (before its start) does not exist for the engine. A `k` that reaches before the first record yields null. This is funding-data warm-up: required offsets that are not yet present remain null, count toward null evaluations, and make the dependent rule false. They do not become zero and are never back-filled. If the required funding history is unavailable for the requested evaluation, the run must report NO RESULT / INSUFFICIENT DATA rather than silently treating missing values as valid observations.
+- A record outside the bundle (before its start) does not exist for the engine. A `k` that reaches before the first record yields null. During an initial funding-data warm-up, required offsets that are not yet present remain null, count toward null evaluations, and make the dependent rule false; they do not become zero and are never back-filled. The requested scoring interval must begin only after all funding offsets required by the strategy are available. If a required offset is unavailable at any decision within that scoring interval, the run must report NO RESULT / INSUFFICIENT DATA rather than silently treating missing values as valid observations.
 - Funding records are never used by `window` indicators in v1. Only direct offset reads are allowed.
 
 UNKNOWN, not decided here and not to be implied by the engine until verified:
 
-1. Whether a record's `time` marks the start or the end of the period its rate applies to, and whether the rate was knowable before `time`. The conservative rule above treats a record as observable only at its actual `time`.
+1. Whether a record's `time` marks the start or the end of the period its rate applies to, and whether the rate was knowable before `time`. The conservative rule above treats a record as observable only after its actual `time`.
 2. Which historical price underlies the payment. The collector has no oracle series (see section 9).
 3. The settlement formula and sign convention. This document makes no claim about them.
 4. Whether `fundingHistory` records can be revised after publication.
@@ -83,7 +83,7 @@ The DSL is restricted by construction. It is not an operating-system sandbox, an
 
 ## 6. Verdicts
 
-Highest v1 engine verdict: **EXPLORATORY**. Allowed engine verdicts: NO RESULT / INSUFFICIENT DATA, EXPLORATORY, REJECTED. **PASS is unavailable in v1.** It requires independently anchored holdout integrity and exact funding data, and Stage 1 has neither. The requirements are not weakened to make PASS reachable. The separate Strategy Lab skill uses a broader PASS / WEAK / REJECTED reporting vocabulary; that vocabulary is not the Stage 1 engine verdict enum. Stage 1 does not emit WEAK because no distinct WEAK state is defined in this design.
+Highest v1 engine verdict: **EXPLORATORY**. Allowed engine verdicts: NO RESULT / INSUFFICIENT DATA, EXPLORATORY, REJECTED. **PASS is unavailable in v1.** It requires independently anchored holdout integrity and exact funding data, and Stage 1 has neither. The requirements are not weakened to make PASS reachable. The separate Strategy Lab skill uses a different PASS / WEAK / REJECTED reporting vocabulary; that vocabulary is not the Stage 1 engine verdict enum. No mapping between the two verdict systems is defined here. Stage 1 does not emit WEAK because no distinct WEAK state is defined in this design.
 
 Every report ends: "A backtest describes this data under these assumptions. It does not show future profitability, and it is not a Risk PASS or trade approval."
 
