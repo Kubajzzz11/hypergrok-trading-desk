@@ -461,6 +461,10 @@ class StaticImportChecks(unittest.TestCase):
     ALLOWED_IMPORTS = {"__future__", "backtest", "bisect", "csv", "dataclasses", "dataset_core", "decimal", "hashlib", "io", "json", "re", "typing"}
     FORBIDDEN_NAMES = {"eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "globals", "locals", "getattr", "setattr", "vars"}
     FORBIDDEN_ATTRIBUTES = {"environ", "getenv", "system", "popen", "Popen", "urlopen", "connect", "socket", "read_text", "write_text", "read_bytes", "write_bytes"}
+    # The one narrow exception (docs/STAGE1_DECISIONS.md 11.9, G-7): the engine records its own source
+    # hash and the Python runtime, which needs `sys` and a read of its own source files. Nothing else.
+    PER_FILE_IMPORTS = {"engine.py": {"sys", "pathlib"}}
+    PER_FILE_ATTRIBUTES = {"engine.py": {"read_bytes"}}
 
     def package_files(self):
         folder = os.path.join(HERE, "backtest")
@@ -481,7 +485,8 @@ class StaticImportChecks(unittest.TestCase):
                 else:
                     continue
                 for module in modules:
-                    self.assertIn(module, self.ALLOWED_IMPORTS, f"{os.path.basename(path)} imports {module}")
+                    allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(os.path.basename(path), set())
+                    self.assertIn(module, allowed, f"{os.path.basename(path)} imports {module}")
 
     def test_no_dynamic_execution_environment_process_or_file_access(self):
         for path in self.package_files():
@@ -491,7 +496,8 @@ class StaticImportChecks(unittest.TestCase):
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     self.assertNotIn(node.id, self.FORBIDDEN_NAMES, f"{os.path.basename(path)} uses {node.id}")
                 if isinstance(node, ast.Attribute):
-                    self.assertNotIn(node.attr, self.FORBIDDEN_ATTRIBUTES, f"{os.path.basename(path)} uses .{node.attr}")
+                    forbidden = self.FORBIDDEN_ATTRIBUTES - self.PER_FILE_ATTRIBUTES.get(os.path.basename(path), set())
+                    self.assertNotIn(node.attr, forbidden, f"{os.path.basename(path)} uses .{node.attr}")
 
     def test_no_network_or_exchange_strings(self):
         for path in self.package_files():

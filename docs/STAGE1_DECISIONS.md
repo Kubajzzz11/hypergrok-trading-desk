@@ -1,6 +1,6 @@
 # Stage 1 decisions: Research and Backtesting
 
-Status: planned design record. Implemented so far: the DSL parser (`scripts/backtest/dsl.py`), the pure evaluator (`scripts/backtest/evaluator.py`) and the offline dataset loader (`scripts/backtest/dataset.py`, see section 10). **Everything else described here is not implemented.** No backtest engine, simulator or report exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
+Status: planned design record. Implemented so far: the DSL parser (`scripts/backtest/dsl.py`), the pure evaluator (`scripts/backtest/evaluator.py`) and the offline dataset loader (`scripts/backtest/dataset.py`, see section 10) and the offline execution engine (`scripts/backtest/engine.py`, see section 11). **Everything else described here is not implemented.** No run directory, holdout ledger, fold splitter or collection-to-run pipeline exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
 
 Recorded against `main` at `52d6f60b3ebab1c435d2b96a7b308c14fe026642`. Origin: issue #2.
 
@@ -116,3 +116,73 @@ Stage 1 may report a simplified, approximate margin-risk estimate with `approx_`
 - `Provenance` exposes the manifest hash, per-file hashes, market, DEX, interval, range, `as_of_ms`, source origin and network, retrieval times, coverage counts, duplicate counts and the delisted flag. It is internal consistency only, not independent provenance.
 - The `premium` column is validated and not exposed, because `FundingRecord` has no field for it.
 - The result is data only: no orders, PnL, fees, slippage, funding cash flow, verdict or trade authority.
+
+## 11. Backtest execution engine (implemented, Stage 1 PR 5)
+
+Origin: issue #11, maintainer decision set of 2026-12-21. `scripts/backtest/engine.py` (`run_backtest(spec, dataset, config)`) consumes a `StrategySpec`, a `LoadedDataset` and a `RunConfig`, and returns one immutable `BacktestResult`. It imports no network, subprocess or exchange module, reads no environment variable, places no order, and holds all state local to one call. It reuses the evaluator for every rule value (including ATR) and never mutates its inputs. A result is evidence only. It is not a Risk PASS or trade approval.
+
+### 11.1 Required inputs and units (G-3)
+
+`RunConfig` fields are required, with no defaults: `initial_equity` (Decimal, greater than 0), `taker_fee_bps` (Decimal, 0 to below 10000), `slippage_bps` (Decimal, 0 to below 10000), `score_start_ms` and `score_end_ms` (integers, UTC milliseconds). Decimals must be finite `Decimal` objects: floats, strings, integers and booleans are refused. Zero fees or slippage are allowed only when stated. The fee schedule is not verified. A missing or invalid value gives NO RESULT / INSUFFICIENT DATA with the reasons listed; nothing is defaulted.
+
+With `fee = taker_fee_bps / 10000` and `s = slippage_bps / 10000`, applied on every executed side (entry, signal exit, stop and target; no maker assumption):
+
+- Buy fill (long entry, short exit): `price = reference * (1 + s)`. Sell fill (long exit, short entry): `price = reference * (1 - s)`.
+- Fee on a side: `fee * quantity * fill price` (that side's notional at its fill price).
+- Trade `gross_pnl`: long `q * (exit - entry)`, short `q * (entry - exit)`, using fill prices. `net_pnl = gross_pnl - entry_fee - exit_fee`. Slippage is already inside the fill prices; the report also shows its cost separately.
+- All arithmetic is exact `Decimal` in the evaluator's local context (50 digits, half-even). There is no lot or tick rounding. An arithmetic failure gives NO RESULT.
+
+### 11.2 Scoring interval and timing
+
+- Decision time of bar `i` is `D_i = close_time_ms[i] + 1`. A decision is made at bar `i` iff `score_start_ms <= D_i < score_end_ms` (start inclusive, end exclusive). It sees bars `0..i` only and executes no earlier than the open of bar `i+1`. A bar `k` is simulated iff the decision time of bar `k-1`, which is bar `k`'s open time, lies in the interval. Open times are taken only from the previous bar's close plus one. Bar 0 has no known open and is never executed on.
+- The interval must satisfy: `start < end`; `start >= D_0`; `end <= D_last`; the first decision bar index is at least `bar_lookback`; and, if the strategy reads `funding_rate` at any reachable node, at least `max offset + 1` funding records have `time < D_first`. Otherwise NO RESULT / INSUFFICIENT DATA. A strategy that reads funding on a bundle that did not request it is NO RESULT. Nothing is back-filled or zero-filled. A funding gap later in the interval cannot occur in a loader-verified bundle, which has one record per hour.
+- The engine is flat at `score_start_ms` with `initial_equity`. Earlier bars are warm-up history only. The evaluator sees `in_position = false, bars_in_trade = 0` for them.
+
+### 11.3 Entry and signal exit
+
+- Flat, exactly one of `entry_long` and `entry_short` true: an order is pending and fills at the open of bar `i+1`, adverse slippage applied. Both true: no entry, and the conflict is counted. Neither: nothing.
+- In a position: entry signals are ignored (counted); no flip, pyramiding or overlap. `exit` true schedules a close at the open of bar `i+1`, adverse slippage applied. When `exit` and an entry signal are both true in a position, exit wins. `exit` while flat has no effect and is counted.
+- A signal exit fills at the next open, before that bar's stop and target are evaluated.
+
+### 11.4 Stops and targets
+
+Let `F` be the actual entry fill price and `p` the percent or `m * ATR` distance. ATR comes from the evaluator at the decision bar (the value available then), is frozen at entry and is never recomputed. Stop distance `d_s` is `F * percent / 100` or `multiple * ATR(window)`; target distance `d_t` likewise. A zero or negative distance, a non-positive level or a null ATR rejects the entry (counted, with the reason).
+
+| | Long | Short |
+| --- | --- | --- |
+| stop level | `F - d_s` | `F + d_s` |
+| target level | `F + d_t` | `F - d_t` |
+| stop triggers when | `low <= stop` | `high >= stop` |
+| target triggers when | `high >= target` | `low <= target` |
+| stop reference | `min(stop, open)` | `max(stop, open)` |
+| target reference | `target` | `target` |
+
+The fill is the reference with adverse slippage. A stop gap therefore fills at the worse of the stop level and the bar open, and a target gap gets no price improvement. Triggers are evaluated intrabar on the execution bar's high and low, including the entry bar after its open fill. If one bar triggers both, the stop wins, and this is counted and labelled OHLC ambiguity: candles cannot show which came first. A stop or target exit has no known time inside its bar; the trade records the exit bar and that bar's close time.
+
+### 11.5 Sizing and funding the position (no leverage)
+
+- `fixed_notional`: notional = the configured value. `fixed_fraction_equity`: notional = equity * fraction. `risk_to_stop_fraction`: notional = equity * risk fraction / stop-distance fraction, where stop-distance fraction = `d_s / F` for both sides. Equity is realised cash equity at the decision bar's close; the engine is flat, so it is unchanged at the fill. Quantity = notional / `F`.
+- Reject, and never clamp or resize, when notional is not positive or `notional * (1 + fee) > equity` (the entry fee must be fundable from equity). Rejections are counted with their reasons. No leverage cap is needed. A short can still lose more than its notional on a gap. Equity at or below zero then rejects every later entry, and the result shows the negative equity.
+- No lot-size rounding in v1.
+
+### 11.6 State seen by the evaluator
+
+At the decision of bar `i`, after bar `i`'s fills and stop or target checks: `in_position` is true iff a position is open. `bars_in_trade` is 0 when flat. When open, it is the number of completed bars since the entry fill, so it is 1 at the decision of the bar whose open filled the entry and increases by 1 for each later completed bar. The state observed at each decision is stored and supplied for earlier bars (for example inside `cross_above`).
+
+### 11.7 End of data and funding
+
+- A position open when the last simulated bar ends is not force-closed. It is marked at that bar's close, shown as `unrealised_mtm_pnl` (gross of exit fee and slippage, long `q * (close - F)`, short `q * (F - close)`), and excluded from completed-trade counts, win rate and realised PnL. Its entry fee, already paid, is reported separately as `open_position_entry_fee`.
+- Funding cash flow is excluded from PnL entirely. `funding_rate` is a signal input only. Every report states "funding cash flow not modelled".
+
+### 11.8 Verdicts and metrics
+
+- NO RESULT / INSUFFICIENT DATA: invalid or missing config, insufficient bars or funding in the interval, an arithmetic or evaluator failure, an unreadable engine source, or fewer than 30 completed trades.
+- REJECTED: only a strategy that is not a `StrategySpec`, or a dataset that is not a consistent `LoadedDataset` (non-OHLC-consistent or non-increasing bars, funding disagreeing with provenance). Negative performance is never REJECTED.
+- EXPLORATORY: 30 or more completed trades, whatever the sign of PnL. PASS is unavailable. The 100 completed out-of-sample trades threshold (G-6) is not evaluated, because PR 5 has no holdout or folds.
+- Reported: completed trades, wins and losses (win means net PnL above 0), win rate, realised net PnL after fees and slippage, total fees, total slippage cost, unrealised mark-to-market PnL, ending cash and marked equity, max drawdown (absolute and fraction of the running peak, sampled at each simulated bar close on marked equity, so intrabar drawdown is not seen), exit reasons, signal and rejection counters, and concentration (largest winning trade as a share of gross profit). The whole interval is a single fold; no per-fold split exists.
+
+### 11.9 Run evidence (G-7) and what is not claimed
+
+The result carries the full effective config and its hash, the strategy name, canonical content and hash, the dataset manifest hash and per-file hashes, the engine source hash (SHA-256 over `engine.py`, `evaluator.py` and `dsl.py` as read from disk), Python runtime identity and the limitations. No git commit is recorded, because no child process is allowed. Recording this identity needs `sys` and a read of the engine's own three source files, so `test_backtest_dsl.py` carries one narrow per-file exception for `engine.py` (`sys`, `pathlib` and `read_bytes`). Every other module in the package keeps the strict import and attribute guards.
+
+**G-7 is not fully satisfied by PR 5.** The evidence is returned in memory. Durable run-directory storage, and the engine commit, are a required follow-up. The engine does not model exact funding PnL, exchange liquidation, margin, queue position, partial fills, spreads or liquidity, and does not claim realistic fills. Candle prices have an UNKNOWN underlying price type (section 9).
