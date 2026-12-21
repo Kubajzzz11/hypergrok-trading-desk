@@ -179,8 +179,17 @@ class TamperTest(unittest.TestCase):
     def test_sources_edit_is_refused(self):
         path = self.dir / "sources.json"
         path.write_bytes(path.read_bytes().replace(b"2024-01-02", b"2024-01-03", 1))
-        exc = refuse(self, self.dir, "sources.json", exact=True)
+        # sources.json is the replay input, so the replay regenerates exactly the edited bytes
+        # and the file cannot disagree with itself. The edit is caught because the manifest
+        # records the original sources.json hash, so the refusal names manifest.json.
+        exc = refuse(self, self.dir, "manifest.json", exact=True)
         self.assertIn("differs from replayed evidence", str(exc))
+        manifest = json.loads((self.dir / "manifest.json").read_bytes())
+        recorded = manifest["files"]
+        # The only evidence that no longer matches the manifest is sources.json itself.
+        for name, entry in recorded.items():
+            matches = core.digest((self.dir / name).read_bytes()) == entry["sha256"]
+            self.assertEqual(matches, name != "sources.json", name)
 
     def test_unrelated_edit_does_not_blame_sources(self):
         # Regression for the empty-field wildcard: the named file must be the tampered one.
