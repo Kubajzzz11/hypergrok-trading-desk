@@ -29,7 +29,10 @@ lookback equal to its offset; an indicator has lookback window + lookback of its
 input (ema counts window, as the decision document requires); atr counts window;
 cross_above and cross_below add 1 (they compare with the previous bar); every other
 operator takes the maximum over its operands. Lookback is carried through `ref`, so
-named-expression chains accumulate while parallel branches do not. Bars and funding
+named-expression chains accumulate while parallel branches do not. Only
+expressions reachable from entry_long, entry_short and exit count toward the effective
+lookback and its 200 limit; unused definitions are still parsed, type checked and
+cycle checked. Bars and funding
 records are separate units and are never added together.
 """
 import json
@@ -299,7 +302,9 @@ def _refs_in(node: Node, found: set) -> None:
 # info = (value type "num" or "bool", bar lookback, funding-record lookback, uses funding)
 
 
-def _analyze(node: Node, named: Dict[str, tuple]) -> tuple:
+def _analyze(node: Node, named: Dict[str, tuple], limit: bool = True) -> tuple:
+    # limit=False still type-checks but defers the lookback limit: a definition only counts
+    # against the limit where a strategy root reaches it through a ref.
     op = node.op
     params = dict(node.params)
     if op == "const":
@@ -315,7 +320,7 @@ def _analyze(node: Node, named: Dict[str, tuple]) -> tuple:
     elif op == "atr":
         info = ("num", params["window"], 0, False)
     else:
-        children = [_analyze(child, named) for child in node.operands]
+        children = [_analyze(child, named, limit) for child in node.operands]
         want = "bool" if op in LOGIC or op == "not" else "num"
         for child, child_info in zip(node.operands, children):
             if child_info[0] != want:
@@ -333,9 +338,9 @@ def _analyze(node: Node, named: Dict[str, tuple]) -> tuple:
             if uses_funding:
                 funding += 1
         info = (result, bars, funding, uses_funding)
-    if info[1] > MAX_WINDOW:
+    if limit and info[1] > MAX_WINDOW:
         raise DslError(node.path, f"cumulative lookback of {info[1]} bars exceeds {MAX_WINDOW}")
-    if info[2] > MAX_WINDOW:
+    if limit and info[2] > MAX_WINDOW:
         raise DslError(node.path, f"cumulative lookback of {info[2]} funding records exceeds {MAX_WINDOW}")
     return info
 
@@ -432,9 +437,11 @@ def _build(doc) -> StrategySpec:
 
     infos: Dict[str, tuple] = {}
     for key in order:
-        infos[key] = _analyze(named_nodes[key], infos)
-    bars = max([0] + [i[1] for i in infos.values()])
-    funding = max([0] + [i[2] for i in infos.values()])
+        infos[key] = _analyze(named_nodes[key], infos, limit=False)
+    # Effective lookback comes only from the roots; ref carries the lookback of everything
+    # reachable, so unreferenced definitions never contribute.
+    bars = 0
+    funding = 0
     for key, node in roots.items():
         if node is None:
             continue

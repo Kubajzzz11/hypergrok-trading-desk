@@ -316,19 +316,45 @@ class Limits(Base):
         self.assertEqual(spec.bar_lookback, 200)
         chain["c"] = {"ema": {"of": {"ref": "b"}, "window": 1}}
         error = self.assertRejected(doc(define=chain, entry_long={"gt": [{"ref": "c"}, {"const": 1}]}), "cumulative lookback of 201 bars")
-        self.assertEqual(error.path, "$.define.c")
-        # Defined but unused names are still validated.
-        self.assertRejected(doc(define=chain, entry_long=TRUE_LEAF), "cumulative lookback")
+        self.assertEqual(error.path, "$.entry_long.gt[0]")  # the root reference that reaches the chain
         # Definition order in the document does not matter.
         reordered = {"c": chain["c"], "b": chain["b"], "a": chain["a"]}
-        self.assertRejected(doc(define=reordered, entry_long=TRUE_LEAF), "cumulative lookback")
+        self.assertRejected(doc(define=reordered, entry_long={"gt": [{"ref": "c"}, {"const": 1}]}), "cumulative lookback of 201 bars")
+        # Reached from exit or entry_short, the over-limit chain is rejected too.
+        self.assertRejected(doc(define=chain, exit={"gt": [{"ref": "c"}, {"const": 1}]}), "cumulative lookback of 201 bars")
+        self.assertRejected(doc(define=chain, entry_short={"gt": [{"ref": "c"}, {"const": 1}]}), "cumulative lookback of 201 bars")
+
+    def test_unused_definitions_do_not_affect_effective_lookback(self):
+        over = {
+            "a": {"sma": {"of": CLOSE0, "window": 100}},
+            "b": {"sma": {"of": {"ref": "a"}, "window": 100}},
+            "c": {"ema": {"of": {"ref": "b"}, "window": 1}},
+            "f": {"funding_rate": {"offset": 200}},
+            "g": {"cross_above": [{"ref": "f"}, {"const": 0}]},
+        }
+        spec = parse(doc(define=over, entry_long=TRUE_LEAF))
+        self.assertEqual((spec.bar_lookback, spec.funding_lookback), (0, 0))
+        self.assertEqual([name for name, _ in spec.definitions], ["a", "b", "c", "f", "g"])
+        # Only the referenced part counts, and only transitively.
+        spec = parse(doc(define=over, entry_long={"gt": [{"ref": "b"}, {"const": 1}]}))
+        self.assertEqual((spec.bar_lookback, spec.funding_lookback), (200, 0))
+        # Unused definitions are still validated for syntax, references, types and cycles.
+        self.assertRejected(doc(define={"x": {"sma": {"of": CLOSE0, "window": 201}}}, entry_long=TRUE_LEAF), "between 1 and 200")
+        self.assertRejected(doc(define={"x": {"ref": "nope"}}, entry_long=TRUE_LEAF), "unknown named expression")
+        self.assertRejected(doc(define={"x": {"and": [CLOSE0, TRUE_LEAF]}}, entry_long=TRUE_LEAF), "expected a bool")
+        self.assertRejected(doc(define={"x": {"ref": "y"}, "y": {"ref": "x"}}, entry_long=TRUE_LEAF), "cycle")
+        self.assertRejected(doc(define={"x": {"sma": {"of": {"funding_rate": {"offset": 0}}, "window": 3}}}, entry_long=TRUE_LEAF), "directly")
+
+    def test_referenced_over_limit_funding_chain_is_rejected(self):
+        define = {"f": {"funding_rate": {"offset": 200}}, "g": {"cross_above": [{"ref": "f"}, {"const": 0}]}}
+        self.assertRejected(doc(define=define, entry_long={"gt": [{"ref": "g"}, {"const": 0}]}), "201 funding records")
 
     def test_branches_take_the_maximum_not_the_sum(self):
         define = {"a": {"sma": {"of": CLOSE0, "window": 150}}, "b": {"sma": {"of": CLOSE0, "window": 150}}}
         spec = parse(doc(define=define, entry_long={"gt": [{"add": [{"ref": "a"}, {"ref": "b"}]}, {"const": 1}]}))
         self.assertEqual(spec.bar_lookback, 150)
         define["c"] = {"sma": {"of": {"ref": "a"}, "window": 51}}
-        self.assertRejected(doc(define=define, entry_long=TRUE_LEAF), "cumulative lookback of 201 bars")
+        self.assertRejected(doc(define=define, entry_long={"gt": [{"ref": "c"}, {"const": 1}]}), "cumulative lookback of 201 bars")
 
     def test_crossing_adds_one_bar(self):
         edge = {"bar": {"field": "close", "offset": 200}}
