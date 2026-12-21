@@ -1,3 +1,10 @@
+> **⚠️ Neoficiální pracovní kopie / Independent working copy**  
+> Tento repozitář je kopie původního projektu HyperGrok Trading Desk, na které aktivně pracujeme s cílem projekt dále zdokonalovat, zvyšovat jeho bezpečnost a spolehlivost a postupně ověřovat jeho schopnosti. Kopie zároveň pomáhá snížit riziko dlouhodobé ztráty projektu a zachovat vlastní historii vývoje. Nejde o oficiální repozitář původních autorů.  
+>
+> This is an independent working copy of HyperGrok Trading Desk. It is maintained for ongoing improvements, stronger safety and reliability, and a separately preserved development history to reduce the risk of long-term project loss. It is not the original authors' official repository.
+>
+> ---
+
 <h1>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/opening-bell-mobile.svg">
