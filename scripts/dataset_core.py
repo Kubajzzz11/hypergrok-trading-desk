@@ -2,8 +2,8 @@
 
 Shared by the collector CLI (`research_dataset.py`, which adds the only network code) and the
 offline Stage 1 loader (`backtest/dataset.py`). This module imports no network, subprocess or
-exchange code, reads no environment variables and never signs or trades. `urllib.parse` is used
-only for string parsing of the recorded source origin.
+exchange code, reads no environment variables and never signs or trades. It imports no `urllib`
+at all; the recorded source origin is parsed with a strict regular expression.
 """
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 import re
 import stat
-from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation
 
 HOUR = 3_600_000
@@ -40,23 +39,22 @@ def network_label(base_url):
     return "mainnet" if base_url == MAINNET else "testnet" if base_url == TESTNET else "custom"
 
 
+# Strict origin grammar parsed by hand so this module imports no urllib at all (G-8).
+_ORIGIN = re.compile(r"(?P<scheme>https?)://(?P<host>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+                     r"|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?", re.IGNORECASE | re.ASCII)
+
+
 def normalize_origin(base):
     """Return (origin, network label) for an HTTP(S) origin, or raise ValueError. No I/O."""
     base = (base or MAINNET).rstrip("/")  # an empty origin means the default, as in cli_contract
-    try:
-        url = urlsplit(base)
-        valid = (url.scheme in ("https", "http") and bool(url.hostname)
-                 and url.username is None and url.password is None
-                 and not url.path and not url.query and not url.fragment)
-        url.port  # Validate an explicitly supplied port.
-    except ValueError:
-        valid = False
-    if not valid:
+    match = _ORIGIN.fullmatch(base) if isinstance(base, str) else None
+    if not match or (match["port"] is not None and int(match["port"]) > 65535):
         raise ValueError("base-url must be an HTTP(S) origin without credentials, path, query or fragment")
+    scheme, host, port = match["scheme"].lower(), match["host"].lower(), match["port"]
     # Host and scheme are case-insensitive; the default HTTPS port is implicit.
-    if url.scheme == "https" and url.port in (None, 443):
+    if scheme == "https" and port in (None, "443"):
         for official in (MAINNET, TESTNET):
-            if url.hostname == urlsplit(official).hostname:
+            if host == official[len("https://"):]:
                 return official, network_label(official)
     return base, network_label(base)
 
@@ -359,9 +357,14 @@ def read_verified_bundle(directory, limits=None):
         raise BundleError("sources.json.schema_version", "unsupported sources schema")
     if "requests" not in sources or "parameters" not in sources:
         raise BundleError("sources.json", "sources.json lacks its requests or parameters")
-    replay = ReplayReader(sources["requests"])
-    p = sources["parameters"]
-    result, candles, funding = collect(p, replay)
+    try:
+        replay = ReplayReader(sources["requests"])
+        p = sources["parameters"]
+        result, candles, funding = collect(p, replay)
+    except BundleError:
+        raise
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise BundleError("sources.json", f"sources.json contains invalid replay data: {type(exc).__name__}: {exc}") from exc
     if replay.index != len(replay.records):
         raise BundleError("sources.json.requests", "bundle contains unused requests")
     manifest, expected = bundle_content(p, replay.records, result, candles, funding)

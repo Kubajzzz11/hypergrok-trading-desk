@@ -35,10 +35,13 @@ def make(directory, hours=3, funding=False, **overrides):
     return write_bundle(directory, p, complete_reader(hours, funding))
 
 
-def refuse(test, directory, field, **kwargs):
+def refuse(test, directory, field, exact=False, **kwargs):
+    """Assert the refusal names `field`. An empty expected field is a test bug, never a wildcard."""
+    test.assertTrue(field, "refuse() needs the exact expected field or path")
     with test.assertRaises(DatasetError) as caught:
         load_dataset(directory, **kwargs)
-    test.assertTrue(caught.exception.field.startswith(field), (caught.exception.field, str(caught.exception)))
+    got = caught.exception.field
+    test.assertTrue(got == field if exact else got.startswith(field), (got, str(caught.exception)))
     return caught.exception
 
 
@@ -176,16 +179,79 @@ class TamperTest(unittest.TestCase):
     def test_sources_edit_is_refused(self):
         path = self.dir / "sources.json"
         path.write_bytes(path.read_bytes().replace(b"2024-01-02", b"2024-01-03", 1))
-        refuse(self, self.dir, "")
+        exc = refuse(self, self.dir, "sources.json", exact=True)
+        self.assertIn("differs from replayed evidence", str(exc))
+
+    def test_unrelated_edit_does_not_blame_sources(self):
+        # Regression for the empty-field wildcard: the named file must be the tampered one.
+        path = self.dir / "candles.csv"
+        path.write_bytes(path.read_bytes().replace(b"2000.000000000000000002", b"2000.000000000000000003", 1))
+        refuse(self, self.dir, "candles.csv", exact=True)
+        with self.assertRaises(AssertionError):
+            refuse(self, self.dir, "sources.json", exact=True)
 
     def test_missing_files_are_refused(self):
-        for name in ("candles.csv", "funding.csv", "manifest.json", "sources.json"):
+        # sources.json is read first, so its absence is reported by name; any other missing
+        # evidence file is a directory-inventory mismatch.
+        expected = {"sources.json": "sources.json", "candles.csv": "directory",
+                    "funding.csv": "directory", "manifest.json": "directory"}
+        for name, field in expected.items():
             with self.subTest(name=name):
                 backup = (self.dir / name).read_bytes()
                 (self.dir / name).unlink()
-                refuse(self, self.dir, "")
+                refuse(self, self.dir, field, exact=True)
                 (self.dir / name).write_bytes(backup)
         load_dataset(self.dir)
+
+    def rewrite_sources(self, mutate):
+        path = self.dir / "sources.json"
+        data = json.loads(path.read_bytes())
+        mutate(data)
+        path.write_bytes(core.json_bytes(data))
+
+    def test_wrong_requests_type_is_a_bundle_error_naming_sources(self):
+        for bad in ({}, "x", None, 5, True):
+            with self.subTest(requests=bad):
+                backup = (self.dir / "sources.json").read_bytes()
+                self.rewrite_sources(lambda d: d.__setitem__("requests", bad))
+                refuse(self, self.dir, "sources.json", exact=True)
+                (self.dir / "sources.json").write_bytes(backup)
+        load_dataset(self.dir)
+
+    def test_invalid_parameter_shape_or_value_is_a_bundle_error_naming_sources(self):
+        mutations = {
+            "not_a_dict": lambda p: "x",
+            "list": lambda p: [],
+            "null": lambda p: None,
+            "extra_key": lambda p: dict(p, extra=1),
+            "missing_key": lambda p: {k: v for k, v in p.items() if k != "coin"},
+            "bad_coin": lambda p: dict(p, coin="../etc"),
+            "int_coin": lambda p: dict(p, coin=5),
+            "bad_interval": lambda p: dict(p, interval="7m"),
+            "negative_start": lambda p: dict(p, start_ms=-1),
+            "bad_funding_flag": lambda p: dict(p, with_funding="yes"),
+            "bad_pages": lambda p: dict(p, max_pages=0),
+            "bad_origin": lambda p: dict(p, base_url="https://user:pw@api.hyperliquid.xyz"),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                backup = (self.dir / "sources.json").read_bytes()
+                self.rewrite_sources(lambda d: d.__setitem__("parameters", mutate(d["parameters"])))
+                refuse(self, self.dir, "sources.json", exact=True)
+                (self.dir / "sources.json").write_bytes(backup)
+        load_dataset(self.dir)
+
+    def test_core_wraps_malformed_replay_data_and_keeps_bundle_errors(self):
+        original = (self.dir / "sources.json").read_bytes()
+        self.rewrite_sources(lambda d: d.__setitem__("requests", "x"))
+        with self.assertRaises(core.BundleError) as caught:
+            core.read_verified_bundle(self.dir)
+        self.assertEqual(caught.exception.field, "sources.json")
+        (self.dir / "sources.json").write_bytes(original)
+        self.rewrite_sources(lambda d: d.__setitem__("requests", d["requests"] + [d["requests"][0]]))
+        with self.assertRaises(core.BundleError) as caught:  # an existing BundleError is preserved
+            core.read_verified_bundle(self.dir)
+        self.assertEqual(caught.exception.field, "sources.json.requests")
 
     def test_extra_file_is_refused(self):
         (self.dir / "notes.txt").write_text("x")
@@ -209,7 +275,7 @@ class TamperTest(unittest.TestCase):
                 backup = (self.dir / name).read_bytes()
                 for junk in (b"{not json", b"[" * 100_000, b"\xff\xfe", b'{"a": NaN}', b""):
                     (self.dir / name).write_bytes(junk)
-                    refuse(self, self.dir, "")
+                    refuse(self, self.dir, name)
                 (self.dir / name).write_bytes(backup)
 
     def test_oversize_files_are_refused_before_a_full_read(self):
@@ -382,7 +448,7 @@ class OfflineBoundaryTest(unittest.TestCase):
                 self.assertEqual(len(load_dataset(d).bars), 3)
 
     def test_sources_have_no_forbidden_capabilities(self):
-        banned_imports = {"socket", "ssl", "http", "urllib.request", "urllib.error", "subprocess", "requests",
+        banned_imports = {"socket", "ssl", "http", "urllib", "urllib.parse", "urllib.request", "urllib.error", "subprocess", "requests",
                           "importlib", "ctypes", "pickle", "marshal", "shelve", "cli_contract", "research_dataset"}
         banned_names = {"eval", "exec", "compile", "__import__", "getenv", "environ", "system", "popen", "float"}
         for rel in ("backtest/dataset.py", "dataset_core.py"):
@@ -419,7 +485,10 @@ class CoreRefactorTest(unittest.TestCase):
 
         for base in ("https://api.hyperliquid.xyz", "https://API.hyperliquid.xyz:443/", "https://api.hyperliquid-testnet.xyz",
                      "http://localhost:8080", "https://example.com", "https://u:p@example.com", "https://example.com/x",
-                     "https://example.com?q=1", "ftp://example.com", "https://example.com:99999", "", "https://"):
+                     "https://example.com?q=1", "ftp://example.com", "https://example.com:99999", "", "https://",
+                     "HTTPS://API.HYPERLIQUID-TESTNET.XYZ", "https://api.hyperliquid.xyz:8443", "http://[::1]:8080",
+                     "https://example.com#f", "https://example.com:abc", "https:/example.com",
+                     "https://api.hyperliquid.xyz//", "http://api.hyperliquid.xyz"):
             with self.subTest(base=base):
                 args = argparse.Namespace(timeout=15.0, base_url=base, testnet=False)
                 try:
