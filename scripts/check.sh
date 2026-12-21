@@ -128,6 +128,7 @@ python3 scripts/test_release_bump.py
 python3 scripts/test_check_public_template.py
 python3 scripts/test_opening_bell.py
 python3 scripts/test_hg_math.py
+python3 scripts/test_backtest_dsl.py
 python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py
 python3 scripts/test_desk_doctor.py
