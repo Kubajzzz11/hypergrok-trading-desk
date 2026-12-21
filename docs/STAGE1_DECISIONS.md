@@ -21,7 +21,7 @@ Prohibited in Stage 1: exchange write calls, wallet or API keys, signing, order 
 | G-5 | A local append-only hash-chained ledger and a Git commit practice are audit bookkeeping only. No claim of tamper-proofing or proof of first access. Missing, reset, corrupt or unverifiable history downgrades the result. |
 | G-6 | At least 30 completed trades for exploratory reporting. At least 100 completed trades across pooled out-of-sample evaluation for the stronger-evidence threshold. Per-fold counts and performance are reported, concentration is disclosed, and a large fold must not hide a weak or failing fold. Neither threshold proves profitability. |
 | G-7 | Each run stores the full strategy, config and dataset inputs, and records the exact engine commit or source hash and the runtime. No engine snapshot in v1. Replay requires the referenced engine source to stay retrievable. Otherwise verification can detect the mismatch but cannot reproduce the run. |
-| G-8 | A network-free loader is extracted. The offline engine's import path has no module-level `urllib`. Collection stays separate and explicitly invoked. |
+| G-8 | A network-free loader will be extracted. The offline engine's import path will have no module-level `urllib`. Collection stays separate and explicitly invoked. |
 
 ## 3. DSL v1 closed vocabulary
 
@@ -51,10 +51,10 @@ Verified from the current repository (`scripts/research_dataset.py`, `FUNDING_FI
 
 Planned rule (recommendation recorded here as design intent):
 
-- `funding_rate` at offset `k` is the `k`-th most recent funding record whose actual `time` is less than or equal to the decision time. The decision time is `T + 1` of the bar being decided. `k=0` is the latest such record.
+- `funding_rate` at offset `k` is the `k`-th most recent funding record whose actual `time` is strictly earlier than the decision time. The decision time is `T + 1` of the bar being decided. `k=0` is the latest such record. A record timestamped exactly at `T + 1` is not treated as observable for that decision; it becomes eligible only for a later decision.
 - The offset counts funding **records**, not bars. On a 1h interval one record is roughly one bar. On a 4h interval, `k=1` is about one hour back, not four. A strategy author must not assume bar alignment.
 - The 200 limit in section 4 bounds `k` for funding records as well. 200 records is about 8.3 days, regardless of bar interval.
-- A record outside the bundle (before its start) does not exist for the engine. A `k` that reaches before the first record yields null. Nothing is back-filled and absent funding is never zero.
+- A record outside the bundle (before its start) does not exist for the engine. A `k` that reaches before the first record yields null. This is funding-data warm-up: required offsets that are not yet present remain null, count toward null evaluations, and make the dependent rule false. They do not become zero and are never back-filled. If the required funding history is unavailable for the requested evaluation, the run must report NO RESULT / INSUFFICIENT DATA rather than silently treating missing values as valid observations.
 - Funding records are never used by `window` indicators in v1. Only direct offset reads are allowed.
 
 UNKNOWN, not decided here and not to be implied by the engine until verified:
@@ -83,7 +83,7 @@ The DSL is restricted by construction. It is not an operating-system sandbox, an
 
 ## 6. Verdicts
 
-Highest v1 verdict: **EXPLORATORY**. Allowed: NO RESULT / INSUFFICIENT DATA, EXPLORATORY, REJECTED. **PASS is unavailable in v1.** It requires independently anchored holdout integrity and exact funding data, and Stage 1 has neither. The requirements are not weakened to make PASS reachable. WEAK is unreachable for the same reasons.
+Highest v1 engine verdict: **EXPLORATORY**. Allowed engine verdicts: NO RESULT / INSUFFICIENT DATA, EXPLORATORY, REJECTED. **PASS is unavailable in v1.** It requires independently anchored holdout integrity and exact funding data, and Stage 1 has neither. The requirements are not weakened to make PASS reachable. The separate Strategy Lab skill uses a broader PASS / WEAK / REJECTED reporting vocabulary; that vocabulary is not the Stage 1 engine verdict enum. Stage 1 does not emit WEAK because no distinct WEAK state is defined in this design.
 
 Every report ends: "A backtest describes this data under these assumptions. It does not show future profitability, and it is not a Risk PASS or trade approval."
 
