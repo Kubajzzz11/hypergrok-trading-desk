@@ -24,8 +24,9 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
-from decimal import ROUND_DOWN, Decimal, DecimalException
+from decimal import Decimal, DecimalException
 
+from hg_math import lot, number, round_down
 from cli_contract import (
     ReadOnlyParser,
     add_network_arguments,
@@ -60,14 +61,6 @@ SAFETY = "No key requested. No account read. No order created or sent."
 
 class UnpriceableStop(ValueError):
     """The slippage the market implies leaves no positive stop fill to size from."""
-
-
-def lot(sz_decimals: int) -> Decimal:
-    return Decimal(1).scaleb(-sz_decimals)
-
-
-def round_down(size: Decimal, sz_decimals: int) -> Decimal:
-    return size.quantize(lot(sz_decimals), rounding=ROUND_DOWN)
 
 
 def walk(levels: list[dict], size: Decimal) -> tuple[Decimal, Decimal]:
@@ -323,18 +316,6 @@ def render(report: dict) -> str:
         "Facts only. This is not a trading signal.",
     ])
     return "\n".join(lines)
-
-
-def number(name: str, allow_zero: bool = False):
-    def parse(text: str) -> Decimal:
-        try:
-            value = Decimal(text)
-        except DecimalException:
-            raise argparse.ArgumentTypeError(f"{name} must be a number")
-        if not value.is_finite() or value < 0 or (value == 0 and not allow_zero):
-            raise argparse.ArgumentTypeError(f"{name} must be finite and {'nonnegative' if allow_zero else 'positive'}")
-        return value
-    return parse
 
 
 def main(argv=None) -> int:
