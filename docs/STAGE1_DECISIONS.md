@@ -1,6 +1,6 @@
 # Stage 1 decisions: Research and Backtesting
 
-Status: planned design record. **Nothing described here is implemented.** No backtest engine exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
+Status: planned design record. Implemented so far: the DSL parser (`scripts/backtest/dsl.py`), the pure evaluator (`scripts/backtest/evaluator.py`) and the offline dataset loader (`scripts/backtest/dataset.py`, see section 10). **Everything else described here is not implemented.** No backtest engine, simulator or report exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
 
 Recorded against `main` at `52d6f60b3ebab1c435d2b96a7b308c14fe026642`. Origin: issue #2.
 
@@ -105,3 +105,14 @@ Stage 1 may report a simplified, approximate margin-risk estimate with `approx_`
 6. The exchange's margin and liquidation rules.
 7. A dated historical listing universe and fee history.
 8. Measured evaluator cost at the window limit.
+
+## 10. Dataset loader (implemented)
+
+`scripts/backtest/dataset.py` loads an existing bundle for the evaluator (G-8). The network-free format, validation and replay verifier moved unchanged from `scripts/research_dataset.py` into `scripts/dataset_core.py`; the collector CLI and its `urllib` client stay in `research_dataset.py` and re-export the shared names. Neither new module imports `urllib.request`, `urllib.error`, `socket`, `http`, `subprocess` or `cli_contract`. `dataset_core` imports `urllib.parse` only to parse the recorded source origin as a string; tests check that no network module is loaded.
+
+- Accepts only a bundle that replays offline to byte-identical evidence and whose `result.status` is `complete`. Any other state raises `DatasetError` with a field or path (for example `candles.csv:7:o`). The range is never cropped.
+- `Bar.close_time_ms` is the candle `T`; `FundingRecord.time_ms` is the actual funding `time`. Values are exact `Decimal`. Funding keeps the collector's one-record-per-UTC-hour rule, and rows must be strictly increasing. Absent funding is an empty tuple with `funding_requested` false, never zero. `require_funding=True` rejects such a bundle.
+- Bounds: 5000 candle rows, one funding row per requested hour and at most the evaluator's 100,000 records (a longer request is refused rather than truncated), and file byte limits of 1 MiB manifest, 64 MiB sources, 4 MiB candles and 32 MiB funding.
+- `Provenance` exposes the manifest hash, per-file hashes, market, DEX, interval, range, `as_of_ms`, source origin and network, retrieval times, coverage counts, duplicate counts and the delisted flag. It is internal consistency only, not independent provenance.
+- The `premium` column is validated and not exposed, because `FundingRecord` has no field for it.
+- The result is data only: no orders, PnL, fees, slippage, funding cash flow, verdict or trade authority.

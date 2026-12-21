@@ -458,7 +458,7 @@ class StaticImportChecks(unittest.TestCase):
     dynamic imports or attribute tricks. Safety rests on the parser treating the
     document as data, and on review."""
 
-    ALLOWED_IMPORTS = {"__future__", "backtest", "bisect", "dataclasses", "decimal", "json", "re", "typing"}
+    ALLOWED_IMPORTS = {"__future__", "backtest", "bisect", "csv", "dataclasses", "dataset_core", "decimal", "hashlib", "io", "json", "re", "typing"}
     FORBIDDEN_NAMES = {"eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "globals", "locals", "getattr", "setattr", "vars"}
     FORBIDDEN_ATTRIBUTES = {"environ", "getenv", "system", "popen", "Popen", "urlopen", "connect", "socket", "read_text", "write_text", "read_bytes", "write_bytes"}
 

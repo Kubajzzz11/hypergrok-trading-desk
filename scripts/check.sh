@@ -130,6 +130,7 @@ python3 scripts/test_opening_bell.py
 python3 scripts/test_hg_math.py
 python3 scripts/test_backtest_dsl.py
 python3 scripts/test_backtest_evaluator.py
+python3 scripts/test_backtest_dataset.py
 python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py
 python3 scripts/test_desk_doctor.py
