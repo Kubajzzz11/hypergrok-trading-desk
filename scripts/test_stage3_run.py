@@ -76,6 +76,37 @@ class Stage3RunTest(unittest.TestCase):
             self.assertTrue((d / "equity_curve.csv").read_text().startswith("bar_close_time_ms,marked_equity"))
             self.assertIn("does not show future", (d / "report.txt").read_text())
 
+    def test_g7_wording_is_corrected_and_stale_text_absent(self):
+        self.assertEqual(stage3_run.main(self.args()), 0)
+        for slip in ("5", "10", "20"):
+            d = self.root / "out" / f"slippage_{slip}bps"
+            summary = json.loads((d / "summary.json").read_text())
+            limits = " ".join(summary["limitations"])
+            report = (d / "report.txt").read_text()
+            for text in (limits, report):
+                for stale in ("G-7 is not fully satisfied", "results are not durably stored",
+                              "returned in memory only", "follow-up requirement"):
+                    self.assertNotIn(stale, text)
+                self.assertIn("published, fsynced and read back in the CI runner's local directory", text)
+                self.assertIn("not long-term retention, an independent copy, tamper resistance or replayability", text)
+                self.assertIn("archive_verified_l1 means only", text)
+                self.assertIn("No replay was attempted", text)
+                self.assertIn("no signature or external timestamp", text)
+                self.assertIn("does not contain a verified Git commit identity", text)
+                self.assertIn("environment-supplied", text)
+                self.assertIn("not bound to the run record and not verified against the checked-out tree", text)
+                self.assertIn("retained for 90 days, not permanently", text)
+            self.assertIn("G-7 (Stage 3 evidence status):", report)
+            self.assertNotIn("\nG-7: ", report)
+
+    def test_engine_text_and_stored_record_are_unchanged(self):
+        from backtest import engine
+        self.assertIn("G-7 is not fully satisfied", " ".join(engine.LIMITATIONS))
+        self.assertIn("in memory only", engine.G7_STATUS)
+        self.assertEqual(stage3_run.main(self.args()), 0)
+        stored = "".join(p.read_text() for p in (self.root / "runs").glob("*.json"))
+        self.assertIn("G-7 is not fully satisfied", stored)
+
     def test_candle_count_mismatch_is_no_run(self):
         self.assertEqual(stage3_run.main(self.args(**{"--expect-candles": N + 1})), 2)
         self.assertFalse((self.root / "out").exists())
