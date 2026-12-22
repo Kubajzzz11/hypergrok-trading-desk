@@ -125,6 +125,7 @@ class StoredRun:
     storage_status: str
     source_scheme: str = LEGACY_SCHEME  # "legacy-v1" (four files, no domain tag) or the v2 engine scheme
     source_components: Tuple[Tuple[str, str], ...] = ()  # (component name, sha256) for v2; empty for legacy-v1
+    source_component_files: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = ()  # (component name, recorded entries)
 
 
 # ---- Canonical JSON -----------------------------------------------------------------
@@ -391,10 +392,19 @@ def _decode_identity(value, result):
     else:
         if loader is None or storage is None:
             raise _bad("body.source_identity.components", "dataset_loader and storage are required with an engine source identity")
-        engine_files = set(result.engine_source_files)
-        if not set(loader[0]) <= engine_files:
-            raise _bad("body.source_identity.components.dataset_loader.files", "must be entries of engine_source_files")
-        if set(loader[0]) & set(storage[0]) or {p for p, _ in storage[0]} & {p for p, _ in result.engine_source_files}:
+        engine_files = tuple(tuple(e) for e in result.engine_source_files)
+        # Exact relationship, not a path-set check: the loader manifest is precisely the engine entries whose path
+        # is a declared loader path (same path AND same digest), with no missing, extra or reordered entry.
+        loader_entries = tuple(tuple(e) for e in loader[0])
+        if tuple(p for p, _ in loader_entries) != _engine.LOADER_SOURCE_PATHS:
+            raise _bad("body.source_identity.components.dataset_loader.files", "paths are not the declared dataset-loader manifest")
+        if loader_entries != tuple(e for e in engine_files if e[0] in _engine.LOADER_SOURCE_PATHS):
+            raise _bad("body.source_identity.components.dataset_loader.files", "must equal the matching entries of engine_source_files exactly")
+        # The storage paths are part of the scheme's declared contract. This reads no local file: it only refuses
+        # a record that omits, adds or renames a storage file relative to hypergrok.storage-source.v1.
+        if tuple(p for p, _ in storage[0]) != _engine.STORAGE_SOURCE_PATHS:
+            raise _bad("body.source_identity.components.storage.files", "paths are not the declared storage manifest")
+        if {p for p, _ in storage[0]} & {p for p, _ in engine_files}:
             raise _bad("body.source_identity.components.storage.files", "storage files must not be part of the engine identity")
     return loader, storage
 
@@ -491,41 +501,69 @@ def _decode_record(data: bytes, expected_run_id: Optional[str]) -> StoredRun:
         raise _bad("record", "is not byte-for-byte canonical JSON")
     scheme = LEGACY_SCHEME if identity is None else _engine.ENGINE_SCHEME
     comps = () if identity is None else (("dataset_loader", identity[0]), ("storage", identity[1]))
+    present = tuple((n, c) for n, c in comps if c is not None)
     return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits, STATUS_UNVERIFIED_BYTES,
-                     scheme, tuple((n, c[1]) for n, c in comps if c is not None))
+                     scheme, tuple((n, c[1]) for n, c in present), tuple((n, tuple(tuple(e) for e in c[0])) for n, c in present))
 
 
-def compare_local_source(stored: StoredRun) -> Tuple[str, ...]:
-    """Compare the stored source hashes with the source files on disk now. Returns one line per difference.
-
-    An empty tuple means the local files match the hashes the run recorded. It does not mean the run is
-    valid, tamper-free or replayable, and a difference does not make the record invalid: it only says the
-    local source is not the source that produced this run. Pure reads of the explicit listed files.
-    """
-    result = stored.result
-    expected = [(p if stored.source_scheme != LEGACY_SCHEME else "backtest/" + p, h) for p, h in result.engine_source_files]
-    comps = {}
-    if stored.source_scheme != LEGACY_SCHEME:
-        comps = {"dataset_loader": _engine.LOADER_SOURCE_PATHS, "storage": _engine.STORAGE_SOURCE_PATHS}
-    problems = []
-    for path, recorded in expected:
+def _compare_manifest(label, recorded, declared):
+    """Lines for one recorded manifest against the CURRENT declared path list and the local files."""
+    rec, problems = dict(recorded), []
+    for path in declared:
+        if path not in rec:
+            problems.append(f"{label}: {path}: in the current manifest but missing from the record")
+    for path in rec:
+        if path not in declared:
+            problems.append(f"{label}: {path}: in the record but not in the current manifest")
+    for path in sorted(set(rec) & set(declared)):
         try:
             (_, local), = _engine.read_source_entries((path,))
         except (OSError, ValueError):
             problems.append(f"{path}: unreadable or not a regular local file")
             continue
-        if local != recorded:
+        if local != rec[path]:
             problems.append(f"{path}: local bytes differ from the recorded hash")
-    if stored.source_scheme != LEGACY_SCHEME:
-        for name, recorded in stored.source_components:
+    return problems
+
+
+def compare_local_source(stored: StoredRun) -> Tuple[str, ...]:
+    """Compare a stored record with the source files on disk now. Returns one line per difference.
+
+    This is not decoding: decode_record never reads a local file. Here a v2 record is compared against the
+    CURRENT declared manifests (engine, dataset-loader, storage), reporting each path that is missing from the
+    record, extra in the record, unreadable locally (missing, symlink, not a regular file) or changed, plus a
+    component digest mismatch. An empty tuple means the local files match what the run recorded. It does not
+    mean the run is valid, tamper-free or replayable, and a difference does not invalidate the record.
+    A legacy-v1 record is compared on its four original names only, mapped to backtest/<name>.
+    """
+    result = stored.result
+    if stored.source_scheme == LEGACY_SCHEME:
+        problems = []
+        for path, recorded in [("backtest/" + p, h) for p, h in result.engine_source_files]:
             try:
-                files = _engine.read_source_entries(comps[name])
-                local = _engine.source_manifest_digest(_engine.LOADER_SCHEME if name == "dataset_loader" else _engine.STORAGE_SCHEME, files)
+                (_, local), = _engine.read_source_entries((path,))
             except (OSError, ValueError):
-                problems.append(f"{name}: local files unreadable")
+                problems.append(f"{path}: unreadable or not a regular local file")
                 continue
             if local != recorded:
-                problems.append(f"{name}: local component digest differs from the recorded digest")
+                problems.append(f"{path}: local bytes differ from the recorded hash")
+        return tuple(problems)
+    files = dict(stored.source_component_files)
+    problems = _compare_manifest("engine", result.engine_source_files, _engine.ENGINE_SOURCE_PATHS)
+    problems += _compare_manifest("storage", files.get("storage", ()), _engine.STORAGE_SOURCE_PATHS)
+    # loader per-path bytes are already covered by the engine lines (same files); only structure is added here
+    problems += [line for line in _compare_manifest("dataset_loader", files.get("dataset_loader", ()), _engine.LOADER_SOURCE_PATHS)
+                 if line.startswith("dataset_loader:")]
+    schemes = {"dataset_loader": (_engine.LOADER_SCHEME, _engine.LOADER_SOURCE_PATHS), "storage": (_engine.STORAGE_SCHEME, _engine.STORAGE_SOURCE_PATHS)}
+    for name, recorded in stored.source_components:
+        scheme, declared = schemes[name]
+        try:
+            local = _engine.source_manifest_digest(scheme, _engine.read_source_entries(declared))
+        except (OSError, ValueError):
+            problems.append(f"{name}: local files unreadable")
+            continue
+        if local != recorded:
+            problems.append(f"{name}: local component digest differs from the recorded digest")
     return tuple(problems)
 
 

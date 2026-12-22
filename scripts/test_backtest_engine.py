@@ -902,6 +902,51 @@ class SourceIdentityTest(unittest.TestCase):
         with self.assertRaises(OSError):
             eng.read_source_entries(("backtest/does_not_exist.py",))
 
+    def test_non_regular_symlinked_malformed_and_duplicate_sources_are_refused_without_reading(self):
+        import signal
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "backtest").mkdir()
+            (root / "real").mkdir()
+            (root / "real" / "inner.py").write_text("x = 1\n")
+            (root / "good.py").write_text("x = 1\n")
+            (root / "target.py").write_text("x = 1\n")
+            os.symlink(root / "target.py", root / "link.py")
+            os.symlink(root / "real", root / "linkdir")
+            os.symlink(root / "nowhere.py", root / "dangling.py")
+            (root / "isdir.py").mkdir()
+            fifo = hasattr(os, "mkfifo")
+            if fifo:
+                os.mkfifo(root / "fifo.py")
+            fake = str(root / "backtest" / "engine.py")
+            alarm = hasattr(signal, "alarm")
+            if alarm:
+                signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(AssertionError("source read hung")))
+                signal.alarm(10)
+            try:
+                with patch.object(eng, "__file__", fake):
+                    self.assertEqual([p for p, _ in eng.read_source_entries(("good.py",))], ["good.py"])
+                    refused = ["link.py", "linkdir/inner.py", "dangling.py", "isdir.py", "missing.py"] + (["fifo.py"] if fifo else [])
+                    for rel in refused:
+                        with self.subTest(rel):
+                            with self.assertRaises(OSError) as ctx:
+                                eng.read_source_entries((rel,))
+                            self.assertNotIn(tmp, str(ctx.exception))  # no absolute local path leaks
+                    with patch.object(Path, "read_bytes", side_effect=AssertionError("must not read")):
+                        for rel in ("link.py", "isdir.py") + (("fifo.py",) if fifo else ()):
+                            with self.assertRaises(OSError):
+                                eng.read_source_entries((rel,))
+                    for bad in (("Good.py",), ("a//b.py",), ("./good.py",), ("good.PY",), ("\u00e9.py",), (1,), ("",)):
+                        with self.subTest(bad):
+                            with self.assertRaises(OSError):
+                                eng.read_source_entries(bad)
+                    with self.assertRaises((OSError, ValueError)):
+                        eng.read_source_entries(("good.py", "good.py"))  # duplicate path
+            finally:
+                if alarm:
+                    signal.alarm(0)
+
     def test_engine_results_are_stable_across_repeated_runs(self):
         a = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))
         b = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))

@@ -275,16 +275,28 @@ def legacy_source_digest(entries) -> str:
 
 def read_source_entries(paths) -> Tuple[Tuple[str, str], ...]:
     """Hash the exact bytes of each listed file under scripts/. Raises OSError (fail closed) when a path is
-    missing, unreadable or reaches its bytes through a symlink. Only the explicit list is read, never a scan."""
+    missing, unreadable, not a regular file, or is or reaches its bytes through a symlink. Only the explicit
+    list is read, never a scan. Messages name the manifest path only, never an absolute local path.
+
+    Order: reject a symlink or non-regular file BEFORE reading, so a FIFO or device is never opened (a read
+    would block). The check and the read are separate calls, so a file swapped in between is a TOCTOU gap that
+    this does not close; the hash is bookkeeping about the files seen, not proof of what was imported.
+    """
     root = Path(__file__).resolve().parent.parent
     entries = []
     for rel in sorted(paths):
-        if not _PATH_RE.match(rel):
+        if not isinstance(rel, str) or not _PATH_RE.match(rel) or not rel.isascii():
             raise OSError("source path is not canonical")
         target = root / rel
-        if target.resolve() != target:
-            raise OSError("source path is a symlink or reaches its bytes through one")
-        entries.append((rel, hashlib.sha256(target.read_bytes()).hexdigest()))
+        if target.is_symlink() or target.resolve() != target:
+            raise OSError(f"{rel}: is a symlink or reaches its bytes through one")
+        if not target.is_file():
+            raise OSError(f"{rel}: not a regular file")
+        try:
+            data = target.read_bytes()
+        except OSError:
+            raise OSError(f"{rel}: unreadable") from None
+        entries.append((rel, hashlib.sha256(data).hexdigest()))
     return check_source_entries(entries)
 
 

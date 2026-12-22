@@ -881,6 +881,103 @@ class SourceIdentityV2Test(Base):
         self.assertEqual(self.listing(), [])
 
 
+class SourceIdentityCorrectionsTest(Base):
+    """Audit findings 1 and 2: exact loader/engine and storage manifest relationships. Offline, synthetic."""
+    def comp(self, b, name):
+        return b["source_identity"]["components"][name]
+
+    def set_files(self, b, name, files):
+        scheme = runstore._engine.LOADER_SCHEME if name == "dataset_loader" else runstore._engine.STORAGE_SCHEME
+        c = self.comp(b, name)
+        c["files"] = files
+        c["sha256"] = runstore._engine.source_manifest_digest(scheme, [tuple(e) for e in files])  # internally consistent digest
+
+    def refused(self, mutate, error=RunIntegrityError):
+        tree = json.loads(self.raw(self.save()))
+        mutate(tree["body"])
+        with self.assertRaises(error):
+            runstore.decode_record(rehash(tree))
+        for name in self.listing():
+            os.unlink(self.path(name))
+
+    def test_loader_manifest_must_equal_the_engine_entries_exactly(self):
+        def digest_changed(b):  # same paths, one digest differs from the engine entry, component digest recomputed
+            files = [list(e) for e in self.comp(b, "dataset_loader")["files"]]
+            files[0][1] = flip(files[0][1])
+            self.set_files(b, "dataset_loader", files)
+
+        def omitted(b):
+            self.set_files(b, "dataset_loader", self.comp(b, "dataset_loader")["files"][:1])
+
+        def added(b):  # a real engine entry that is not a declared loader path
+            extra = next(e for e in b["result"]["engine_source_files"] if e[0] == "backtest/dsl.py")
+            self.set_files(b, "dataset_loader", sorted(self.comp(b, "dataset_loader")["files"] + [extra]))
+
+        def duplicated(b):
+            files = self.comp(b, "dataset_loader")["files"]
+            c = self.comp(b, "dataset_loader")
+            c["files"] = files + [files[-1]]
+            c["sha256"] = "0" * 64
+        cases = {"digest mismatch": digest_changed, "path omitted": omitted, "path added": added, "duplicate": duplicated,
+                 "swapped": lambda b: self.comp(b, "dataset_loader").update(files=self.comp(b, "dataset_loader")["files"][::-1])}
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+
+    def test_storage_manifest_must_be_the_declared_one(self):
+        runstore_entry = lambda b: self.comp(b, "storage")["files"][0]
+        dsl_entry = lambda b: next(e for e in b["result"]["engine_source_files"] if e[0] == "backtest/dsl.py")
+        cases = {
+            "omitted": lambda b: self.comp(b, "storage").update(files=[], sha256="0" * 64),
+            "added": lambda b: self.set_files(b, "storage", [runstore_entry(b), ["zz_extra.py", "a" * 64]]),
+            "renamed": lambda b: self.set_files(b, "storage", [["backtest/other.py", runstore_entry(b)[1]]]),
+            "engine file instead": lambda b: self.set_files(b, "storage", [dsl_entry(b)]),
+            "digest mismatch": lambda b: self.comp(b, "storage").__setitem__("sha256", flip(self.comp(b, "storage")["sha256"])),
+            "malformed path": lambda b: self.comp(b, "storage").__setitem__("files", [["../runstore.py", "a" * 64]]),
+            "duplicate": lambda b: self.comp(b, "storage").__setitem__("files", [runstore_entry(b), runstore_entry(b)]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+
+    def test_save_builds_only_from_the_declared_storage_manifest(self):
+        eng = runstore._engine
+        for declared in ((), ("backtest/dsl.py", "backtest/runstore.py"), ("backtest/evaluator.py",), ("backtest/runstore.py", "backtest/nope.py")):
+            with self.subTest(declared):
+                with patch.object(eng, "STORAGE_SOURCE_PATHS", declared):
+                    with self.assertRaises((RunStoreError, RunIntegrityError)):
+                        save_run(self.root, self.result)
+                self.assertEqual(self.listing(), [])
+        stored = load_run(self.root, self.save())  # an ordinary valid v2 record still saves, decodes and loads
+        self.assertEqual((stored.format_version, stored.result), (2, self.result))
+
+    def test_local_comparison_uses_the_current_declared_manifests_and_reports_each_path(self):
+        eng = runstore._engine
+        stored = load_run(self.root, self.save())
+        self.assertEqual(runstore.compare_local_source(stored), ())
+        with patch.object(eng, "STORAGE_SOURCE_PATHS", ("backtest/dsl.py", "backtest/runstore.py")):
+            self.assertIn("storage: backtest/dsl.py: in the current manifest but missing from the record", runstore.compare_local_source(stored))
+        with patch.object(eng, "STORAGE_SOURCE_PATHS", ("backtest/evaluator.py",)):
+            self.assertIn("storage: backtest/runstore.py: in the record but not in the current manifest", runstore.compare_local_source(stored))
+        with patch.object(eng, "LOADER_SOURCE_PATHS", ("backtest/dataset.py",)):
+            self.assertIn("dataset_loader: dataset_core.py: in the record but not in the current manifest", runstore.compare_local_source(stored))
+        with patch.object(eng, "ENGINE_SOURCE_PATHS", eng.ENGINE_SOURCE_PATHS + ("backtest/new_module.py",)):
+            self.assertIn("engine: backtest/new_module.py: in the current manifest but missing from the record", runstore.compare_local_source(stored))
+        omitted = dataclasses.replace(stored, source_component_files=tuple((n, ()) for n, _ in stored.source_component_files))
+        lines = runstore.compare_local_source(omitted)  # a record with its storage file omitted is reported, not accepted
+        self.assertIn("storage: backtest/runstore.py: in the current manifest but missing from the record", lines)
+
+    def test_local_comparison_reports_a_changed_or_unreadable_local_storage_file(self):
+        stored = load_run(self.root, self.save())
+        original = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda path: original(path) + (b" " if path.name == "runstore.py" else b"")):
+            self.assertIn("backtest/runstore.py: local bytes differ from the recorded hash", runstore.compare_local_source(stored))
+        with patch.object(Path, "is_file", lambda path: False):
+            lines = runstore.compare_local_source(stored)
+        self.assertIn("backtest/runstore.py: unreadable or not a regular local file", lines)
+        self.assertFalse([l for l in lines if str(Path(__file__).parent) in l])
+
+
 class LegacyV1Test(unittest.TestCase):
     def test_a_stored_v1_record_decodes_and_verifies_exactly_as_before(self):
         stored = runstore.decode_record(LEGACY_V1_RECORD, LEGACY_V1_RUN_ID)
