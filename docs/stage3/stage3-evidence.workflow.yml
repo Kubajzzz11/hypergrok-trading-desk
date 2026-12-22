@@ -1,0 +1,55 @@
+# STAGED COPY. Install as .github/workflows/stage3-evidence.yml; the automation that prepared it cannot write that path.
+# Manual only. Merging this file does not authorize a run: the first dispatch needs separate explicit maintainer approval.
+# It collects public read-only Hyperliquid candles through scripts/research_dataset.py and simulates offline. No secrets, no keys.
+name: Stage 3 evidence
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type yes to run the approved Stage 3 historical experiment. Anything else stops before network access."
+        type: choice
+        required: true
+        default: "no"
+        options: ["no", "yes"]
+      retention_days:
+        description: "Artifact retention in days (integer, maintainer decision; no default, 0 is refused)."
+        type: string
+        required: true
+# Narrowest token: checkout and artifact upload need only contents: read. upload-artifact uses the runtime artifact
+# service, not the GITHUB_TOKEN, so no other scope is granted.
+permissions:
+  contents: read
+concurrency:
+  group: stage3-evidence
+  cancel-in-progress: false
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CONFIRM: ${{ inputs.confirm }}
+      RETENTION_DAYS: ${{ inputs.retention_days }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Collect, verify and simulate (fail closed)
+        run: |
+          python3 scripts/stage3_evidence.py run --evidence "$GITHUB_WORKSPACE/stage3-evidence" \
+            --confirm "$CONFIRM" --retention-days "$RETENTION_DAYS" --from-github-env
+      - name: Verify manifest before upload
+        # hashFiles only sees the workspace, so the evidence root lives there. No directory means the gate refused.
+        if: ${{ always() && hashFiles('stage3-evidence/MANIFEST.sha256.json') != '' }}
+        run: python3 scripts/stage3_evidence.py verify "$GITHUB_WORKSPACE/stage3-evidence"
+      - name: Upload evidence bundle
+        if: ${{ always() && hashFiles('stage3-evidence/MANIFEST.sha256.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage3-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stage3-evidence
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+          include-hidden-files: false
