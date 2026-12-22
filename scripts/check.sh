@@ -133,6 +133,7 @@ python3 scripts/test_backtest_evaluator.py
 python3 scripts/test_backtest_dataset.py
 python3 scripts/test_backtest_engine.py
 python3 scripts/test_backtest_runstore.py
+python3 scripts/test_backtest_folds.py
 python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py
 python3 scripts/test_desk_doctor.py
