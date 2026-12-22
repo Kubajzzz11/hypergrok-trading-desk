@@ -517,7 +517,7 @@ class RootTest(Base):
         for bad in ("", "a\0b", None, 3, os.path.join(self.root, "..", "store")):
             with self.assertRaises((arc.ArchiveRootError, TypeError)):
                 arc.put_object(bad, b"x")
-        self.assertEqual(os.listdir(self.root), ["sub", "viasub"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["sub", "viasub"])
 
     @unittest.skipIf(not LINUX or os.geteuid() == 0, "permission bits do not bind root")
     def test_permission_failures_fail_closed_and_publish_nothing(self):
