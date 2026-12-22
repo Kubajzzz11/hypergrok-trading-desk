@@ -461,6 +461,86 @@ class StaticImportChecks(unittest.TestCase):
     ALLOWED_IMPORTS = {"__future__", "backtest", "bisect", "csv", "dataclasses", "dataset_core", "decimal", "hashlib", "io", "json", "re", "typing"}
     FORBIDDEN_NAMES = {"eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "globals", "locals", "getattr", "setattr", "vars"}
     FORBIDDEN_ATTRIBUTES = {"environ", "getenv", "system", "popen", "Popen", "urlopen", "connect", "socket", "read_text", "write_text", "read_bytes", "write_bytes"}
+    # The one narrow exception (docs/STAGE1_DECISIONS.md 11.9, G-7): the engine records its own source
+    # hash and the Python runtime, which needs `sys` and a read of its own source files. Nothing else.
+    # It is enforced by `check_source` below, not only by the import allowlist:
+    #   - `sys` may only be imported as `import sys` and used as `sys.version` or `sys.implementation`
+    #     (so `sys.modules[...]` and every other route to a loaded module are rejected);
+    #   - `pathlib` may only be imported as `from pathlib import Path`, and `Path` may only be called
+    #     on `__file__`; the `/` operator may only join a name, never a literal path;
+    #   - extra path-writing, deleting and introspection attributes are rejected, as is any `.open(...)` call.
+    PER_FILE_IMPORTS = {"engine.py": {"sys", "pathlib"}}
+    PER_FILE_ATTRIBUTES = {"engine.py": {"read_bytes"}}
+    SYS_ATTRIBUTES = {"version", "implementation"}
+    PER_FILE_FORBIDDEN_ATTRIBUTES = {"engine.py": {
+        "touch", "unlink", "mkdir", "rmdir", "rename", "replace", "chmod", "lchmod", "symlink_to", "hardlink_to",
+        "link_to", "write_text", "write_bytes", "iterdir", "glob", "rglob", "exists", "stat", "lstat", "samefile",
+        "expanduser", "home", "cwd", "absolute", "joinpath", "with_name", "with_suffix", "with_stem", "readlink",
+        "modules", "__dict__", "__builtins__", "__class__", "__subclasses__", "__globals__", "__loader__", "__import__",
+    }}
+
+    # The exception belongs to exactly this canonical file, not to any file named engine.py.
+    ENGINE_PATH = os.path.realpath(os.path.join(HERE, "backtest", "engine.py"))
+
+    def exception_key(self, filename):
+        """'engine.py' only for the canonical package-root engine file, else '' (no exception)."""
+        return "engine.py" if os.path.realpath(filename) == self.ENGINE_PATH else ""
+
+    def check_source(self, source, filename):
+        """Return a list of guard violations for one module's source text."""
+        base = self.exception_key(filename)
+        tree = ast.parse(source, filename=filename)
+        exempt = base in self.PER_FILE_IMPORTS
+        allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(base, set())
+        attributes = (self.FORBIDDEN_ATTRIBUTES - self.PER_FILE_ATTRIBUTES.get(base, set())) | self.PER_FILE_FORBIDDEN_ATTRIBUTES.get(base, set())
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        problems = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom):
+                    if node.level != 0:
+                        problems.append("relative import")
+                    modules = [(node.module or "").split(".")[0]]
+                else:
+                    modules = [alias.name.split(".")[0] for alias in node.names]
+                for module in modules:
+                    if module not in allowed:
+                        problems.append(f"imports {module}")
+                if exempt:
+                    names = [alias.name for alias in node.names]
+                    if isinstance(node, ast.Import) and "sys" in modules and names != ["sys"]:
+                        problems.append("sys must be imported as plain `import sys`")
+                    if isinstance(node, ast.Import) and "pathlib" in modules:
+                        problems.append("pathlib must be imported as `from pathlib import Path`")
+                    if isinstance(node, ast.ImportFrom) and modules == ["sys"]:
+                        problems.append("nothing may be imported from sys")
+                    if isinstance(node, ast.ImportFrom) and modules == ["pathlib"] and names != ["Path"]:
+                        problems.append("only Path may be imported from pathlib")
+                    if any(alias.asname for alias in node.names) and ({"sys", "pathlib"} & set(modules)):
+                        problems.append("sys and pathlib may not be aliased")
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id in self.FORBIDDEN_NAMES:
+                    problems.append(f"uses {node.id}")
+                parent = parents.get(node)
+                if exempt and node.id == "sys":
+                    if not (isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in self.SYS_ATTRIBUTES):
+                        problems.append("sys may only be used as sys.version or sys.implementation")
+                if exempt and node.id == "Path":
+                    ok = (isinstance(parent, ast.Call) and parent.func is node and not parent.keywords and len(parent.args) == 1
+                          and isinstance(parent.args[0], ast.Name) and parent.args[0].id == "__file__")
+                    if not ok:
+                        problems.append("Path may only be called on __file__")
+                if exempt and node.id == "__file__":
+                    ok = isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "Path"
+                    if not ok:
+                        problems.append("__file__ may only be passed to Path")
+            if isinstance(node, ast.Attribute) and node.attr in attributes:
+                problems.append(f"uses .{node.attr}")
+            if exempt and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+                problems.append("calls .open(...)")
+            if exempt and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and not isinstance(node.right, ast.Name):
+                problems.append("the / path operator may only join a name")
+        return problems
 
     def package_files(self):
         folder = os.path.join(HERE, "backtest")
@@ -481,17 +561,56 @@ class StaticImportChecks(unittest.TestCase):
                 else:
                     continue
                 for module in modules:
-                    self.assertIn(module, self.ALLOWED_IMPORTS, f"{os.path.basename(path)} imports {module}")
+                    allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(self.exception_key(path), set())
+                    self.assertIn(module, allowed, f"{os.path.basename(path)} imports {module}")
 
     def test_no_dynamic_execution_environment_process_or_file_access(self):
         for path in self.package_files():
             with open(path, encoding="utf-8") as handle:
-                tree = ast.parse(handle.read(), filename=path)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                    self.assertNotIn(node.id, self.FORBIDDEN_NAMES, f"{os.path.basename(path)} uses {node.id}")
-                if isinstance(node, ast.Attribute):
-                    self.assertNotIn(node.attr, self.FORBIDDEN_ATTRIBUTES, f"{os.path.basename(path)} uses .{node.attr}")
+                self.assertEqual(self.check_source(handle.read(), path), [], os.path.basename(path))
+
+    ENGINE_PRELUDE = "import sys\nfrom pathlib import Path\n"
+    ENGINE_BASELINE = (ENGINE_PRELUDE + "def f(here, name):\n    v = sys.version, sys.implementation.name\n"
+                       "    return Path(__file__).resolve().parent, (here / name).read_bytes(), v\n")
+
+    def engine_problems(self, body, prelude=None):
+        return self.check_source((self.ENGINE_PRELUDE if prelude is None else prelude) + body, self.ENGINE_PATH)
+
+    def test_engine_exception_accepts_only_the_runtime_and_source_read(self):
+        self.assertEqual(self.check_source(self.ENGINE_BASELINE, self.ENGINE_PATH), [])
+        # the same exceptions are not available to any other module
+        self.assertTrue(self.check_source(self.ENGINE_BASELINE, os.path.join(HERE, "backtest", "evaluator.py")))
+
+    def test_engine_exception_is_keyed_to_the_canonical_path_not_the_basename(self):
+        for other in (os.path.join(HERE, "backtest", "sub", "engine.py"), os.path.join(HERE, "engine.py"),
+                      os.path.join(HERE, "vendor", "backtest", "engine.py"), "engine.py", "/tmp/engine.py"):
+            self.assertTrue(self.check_source(self.ENGINE_BASELINE, other), other)
+            self.assertTrue(self.check_source("m = 1\nimport pathlib\n", other), other)
+            self.assertTrue(self.check_source("import sys\nm = sys.modules\n", other), other)
+        self.assertEqual(self.check_source(self.ENGINE_BASELINE, self.ENGINE_PATH), [])
+
+    def test_engine_exception_rejects_sys_modules_and_other_sys_routes(self):
+        for body in ("m = sys.modules['os']\n", "m = sys.modules['os'].remove\n", "x = sys\n", "x = sys.path\n",
+                     "x = sys.stdout\n", "x = sys.exit\n"):
+            self.assertTrue(self.engine_problems(body), body)
+        for prelude in ("from sys import modules\n", "import sys as s\n", "import sys, os\n"):
+            self.assertTrue(self.engine_problems("", prelude), prelude)
+
+    def test_engine_exception_rejects_path_write_delete_and_escape(self):
+        for body in ("Path(__file__).open('w')\n", "Path(__file__).touch()\n", "Path(__file__).unlink()\n",
+                     "Path(__file__).parent.mkdir()\n", "Path(__file__).rmdir()\n", "Path(__file__).rename('x')\n",
+                     "Path(__file__).replace('x')\n", "Path(__file__).chmod(0)\n", "Path(__file__).symlink_to('x')\n",
+                     "Path(__file__).write_bytes(b'')\n", "Path(__file__).write_text('')\n", "Path(__file__).iterdir()\n",
+                     "Path('/etc/passwd').read_bytes()\n", "Path(name).read_bytes()\n", "Path()\n", "p = Path\n",
+                     "x = __file__\n", "x = Path(__file__) / '../secret'\n", "x = Path(__file__).joinpath('a')\n"):
+            self.assertTrue(self.engine_problems(body), body)
+        self.assertTrue(self.engine_problems("", "import pathlib\n"))
+        self.assertTrue(self.engine_problems("", "from pathlib import Path, PurePath\n"))
+        self.assertTrue(self.engine_problems("", "from pathlib import Path as P\n"))
+        self.assertTrue(self.engine_problems("x = open('f')\n"))
+
+    def test_engine_exception_does_not_flag_plain_open_price_fields(self):
+        self.assertEqual(self.engine_problems("def f(bar):\n    return bar.open\n"), [])
 
     def test_no_network_or_exchange_strings(self):
         for path in self.package_files():
