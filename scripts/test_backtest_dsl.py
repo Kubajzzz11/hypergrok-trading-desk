@@ -479,9 +479,16 @@ class StaticImportChecks(unittest.TestCase):
         "modules", "__dict__", "__builtins__", "__class__", "__subclasses__", "__globals__", "__loader__", "__import__",
     }}
 
+    # The exception belongs to exactly this canonical file, not to any file named engine.py.
+    ENGINE_PATH = os.path.realpath(os.path.join(HERE, "backtest", "engine.py"))
+
+    def exception_key(self, filename):
+        """'engine.py' only for the canonical package-root engine file, else '' (no exception)."""
+        return "engine.py" if os.path.realpath(filename) == self.ENGINE_PATH else ""
+
     def check_source(self, source, filename):
         """Return a list of guard violations for one module's source text."""
-        base = os.path.basename(filename)
+        base = self.exception_key(filename)
         tree = ast.parse(source, filename=filename)
         exempt = base in self.PER_FILE_IMPORTS
         allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(base, set())
@@ -554,7 +561,7 @@ class StaticImportChecks(unittest.TestCase):
                 else:
                     continue
                 for module in modules:
-                    allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(os.path.basename(path), set())
+                    allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(self.exception_key(path), set())
                     self.assertIn(module, allowed, f"{os.path.basename(path)} imports {module}")
 
     def test_no_dynamic_execution_environment_process_or_file_access(self):
@@ -567,12 +574,20 @@ class StaticImportChecks(unittest.TestCase):
                        "    return Path(__file__).resolve().parent, (here / name).read_bytes(), v\n")
 
     def engine_problems(self, body, prelude=None):
-        return self.check_source((self.ENGINE_PRELUDE if prelude is None else prelude) + body, "engine.py")
+        return self.check_source((self.ENGINE_PRELUDE if prelude is None else prelude) + body, self.ENGINE_PATH)
 
     def test_engine_exception_accepts_only_the_runtime_and_source_read(self):
-        self.assertEqual(self.check_source(self.ENGINE_BASELINE, "engine.py"), [])
+        self.assertEqual(self.check_source(self.ENGINE_BASELINE, self.ENGINE_PATH), [])
         # the same exceptions are not available to any other module
-        self.assertTrue(self.check_source(self.ENGINE_BASELINE, "evaluator.py"))
+        self.assertTrue(self.check_source(self.ENGINE_BASELINE, os.path.join(HERE, "backtest", "evaluator.py")))
+
+    def test_engine_exception_is_keyed_to_the_canonical_path_not_the_basename(self):
+        for other in (os.path.join(HERE, "backtest", "sub", "engine.py"), os.path.join(HERE, "engine.py"),
+                      os.path.join(HERE, "vendor", "backtest", "engine.py"), "engine.py", "/tmp/engine.py"):
+            self.assertTrue(self.check_source(self.ENGINE_BASELINE, other), other)
+            self.assertTrue(self.check_source("m = 1\nimport pathlib\n", other), other)
+            self.assertTrue(self.check_source("import sys\nm = sys.modules\n", other), other)
+        self.assertEqual(self.check_source(self.ENGINE_BASELINE, self.ENGINE_PATH), [])
 
     def test_engine_exception_rejects_sys_modules_and_other_sys_routes(self):
         for body in ("m = sys.modules['os']\n", "m = sys.modules['os'].remove\n", "x = sys\n", "x = sys.path\n",
