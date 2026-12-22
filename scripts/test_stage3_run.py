@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Offline test for the Stage 3 runner wrapper. Synthetic data only; no network, no trading signal claim."""
+import csv
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import stage3_run  # noqa: E402
+from test_research_dataset import META, FixtureReader, bar, parameters, write_bundle  # noqa: E402
+
+N = 400
+STRATEGY = {"dsl_version": 1, "name": "ema cross fixture",
+            "entry_long": {"cross_above": [{"ema": {"of": {"bar": {"field": "close", "offset": 0}}, "window": 5}},
+                                           {"ema": {"of": {"bar": {"field": "close", "offset": 0}}, "window": 12}}]},
+            "exit": {"cross_below": [{"ema": {"of": {"bar": {"field": "close", "offset": 0}}, "window": 5}},
+                                     {"ema": {"of": {"bar": {"field": "close", "offset": 0}}, "window": 12}}]},
+            "stop": {"percent": 5}, "sizing": {"fixed_fraction_equity": "0.5"}}
+
+
+def wave_bar(i):
+    c = 2000 + 80 * math.sin(i / 9)
+    o = 2000 + 80 * math.sin((i - 1) / 9)
+    return bar(i, o=f"{o:.4f}", h=f"{max(o, c) + 2:.4f}", l=f"{min(o, c) - 2:.4f}", c=f"{c:.4f}")
+
+
+class Stage3RunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bundle = self.root / "bundle"
+        self.bundle.mkdir()
+        write_bundle(self.bundle, parameters(hours=N), FixtureReader(META, [wave_bar(i) for i in range(N)]))
+        (self.root / "strategy.json").write_text(json.dumps(STRATEGY))
+        for d in ("archive", "runs"):
+            (self.root / d).mkdir()
+
+    def args(self, **over):
+        a = {"--bundle": self.bundle, "--strategy": self.root / "strategy.json", "--archive": self.root / "archive",
+             "--run-root": self.root / "runs", "--out": self.root / "out", "--initial-equity": "10000",
+             "--taker-fee-bps": "4.5", "--score-start-ms": str(parameters(hours=N)["start_ms"] + 60 * 3_600_000), "--score-end-ms": str(parameters(hours=N)["end_ms"]),
+             "--expect-candles": str(N)}
+        a.update(over)
+        out = []
+        for k, v in a.items():
+            out += [k, str(v)]
+        for s in ("5", "10", "20"):
+            out += ["--slippage-bps", s]
+        return out
+
+    def test_three_cases_write_artifacts_and_verified_v3_records(self):
+        self.assertEqual(stage3_run.main(self.args()), 0)
+        index = json.loads((self.root / "out" / "index.json").read_text())
+        self.assertEqual(sorted(index["cases"]), ["10", "20", "5"])
+        for slip, case in index["cases"].items():
+            self.assertEqual(case["archive_classification"], "archive_verified_l1")
+            d = self.root / "out" / f"slippage_{slip}bps"
+            summary = json.loads((d / "summary.json").read_text())
+            self.assertEqual(summary["format_version"], 3)
+            self.assertEqual(summary["storage_status"], "durably_stored")
+            self.assertIn("Funding cash flow is not modelled", " ".join(summary["limitations"]))
+            with open(d / "trades.csv") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), summary["completed_trades"])
+            self.assertGreater(len(rows), 0)
+            self.assertTrue((d / "equity_curve.csv").read_text().startswith("bar_close_time_ms,marked_equity"))
+            self.assertIn("does not show future", (d / "report.txt").read_text())
+
+    def test_candle_count_mismatch_is_no_run(self):
+        self.assertEqual(stage3_run.main(self.args(**{"--expect-candles": N + 1})), 2)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_existing_output_directory_is_never_overwritten(self):
+        (self.root / "out").mkdir()
+        with self.assertRaises(FileExistsError):
+            stage3_run.main(self.args())
+
+    def test_missing_input_has_no_default(self):
+        with self.assertRaises(SystemExit):
+            stage3_run.main(["--bundle", str(self.bundle)])
+
+
+if __name__ == "__main__":
+    unittest.main()
