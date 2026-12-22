@@ -34,7 +34,7 @@ jobs:
           python-version: "3.14"
       - name: Collect, verify and simulate (fail closed)
         run: |
-          python3 scripts/stage3_evidence.py run --evidence "$GITHUB_WORKSPACE/stage3-evidence" \\
+          python3 scripts/stage3_evidence.py run --evidence "$GITHUB_WORKSPACE/stage3-evidence" \
             --confirm "$CONFIRM" --from-github-env
       - name: Verify manifest before upload
         id: verify
