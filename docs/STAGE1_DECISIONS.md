@@ -1,6 +1,6 @@
 # Stage 1 decisions: Research and Backtesting
 
-Status: planned design record. Implemented so far: the DSL parser (`scripts/backtest/dsl.py`), the pure evaluator (`scripts/backtest/evaluator.py`) and the offline dataset loader (`scripts/backtest/dataset.py`, see section 10) and the offline execution engine (`scripts/backtest/engine.py`, see section 11). **Everything else described here is not implemented.** No run directory, holdout ledger, fold splitter or collection-to-run pipeline exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
+Status: planned design record. Implemented so far: the DSL parser (`scripts/backtest/dsl.py`), the pure evaluator (`scripts/backtest/evaluator.py`) and the offline dataset loader (`scripts/backtest/dataset.py`, see section 10) and the offline execution engine (`scripts/backtest/engine.py`, see section 11) and the in-memory chronological segment runner (`scripts/backtest/folds.py`, see section 12). **Everything else described here is not implemented.** No run directory, holdout ledger, fold splitter or collection-to-run pipeline exists in this repository. This document does not authorize any exchange action, and it does not change the Risk PASS, exact ticket approval, expiry, single-writer, single-send, secret-store or reconciliation boundaries.
 
 Recorded against `main` at `52d6f60b3ebab1c435d2b96a7b308c14fe026642`. Origin: issue #2.
 
@@ -239,3 +239,25 @@ Not hashed: tests, docs, hooks, `research_dataset.py` (network collector, never 
 **Dependency guard and its limits.** `test_backtest_engine.SourceIdentityTest` walks the local imports from `backtest/engine.py` and `backtest/runstore.py` by AST and requires the closure to equal the manifest, so a new local import fails the test until the manifest is updated. It does not see dynamic imports, which the package AST guards ban separately, nor code reached any other way. It is a drift check, not proof of completeness and not a sandbox. The hash is of the files read from disk at run time, not necessarily the bytes the interpreter imported earlier.
 
 **Not done.** No source snapshot, dataset archive or replay bundle. Replay still needs the matching engine source and dataset bundle to be retrievable.
+
+## 12. Chronological segment runner (implemented, issue 16)
+
+Maintainer-approved contract (issue 16). `scripts/backtest/folds.py` (`run_chronological_segments(spec, dataset, config, segments)`) is an offline orchestration layer over the unchanged engine. It calls `run_backtest` once per segment and returns an in-memory `FoldAggregate`. It changes no engine calculation, verdict enum or verdict logic, no run-store format and no source identity manifest (`folds.py` is not in the import closure of `backtest.engine`). It persists nothing, makes no network call and reads no file. The result is evidence only: it is not a Risk PASS, not trade approval and not a profitability claim.
+
+**Names.** These are chronological segments of one dataset. They are not independent statistical samples, and they are not out-of-sample or holdout evidence. The term out-of-sample is reserved for a later, separately controlled holdout milestone. G-6's "pooled out-of-sample" 100-trade threshold is therefore not evaluated here.
+
+**Geometry.** The caller supplies explicit half-open intervals `[start_ms, end_ms)`; nothing is auto-split, sorted, merged, clipped or repaired. Each pair must be two integers (not bool, not float) in `0..MAX_MS` with `start_ms < end_ms`. Adjacent segments must meet exactly (`end_ms` of one equals `start_ms` of the next); an overlap, a reversed order or a gap raises `FoldError`. For a usable `LoadedDataset`, the union must lie inside the engine's scoring range (first decision time `bars[0].close_time_ms + 1` to last decision time `bars[-1].close_time_ms + 1`), and each segment must contain at least one decision time. A decision exactly at `end_ms` belongs to the next segment only.
+
+**Per segment.** The same strategy, dataset and cost assumptions are used. Only `score_start_ms` and `score_end_ms` of the base `RunConfig` are replaced; the base config's own scoring fields are ignored. Each segment starts flat with the base `initial_equity`. Earlier bars in the dataset serve as warm-up and context, exactly as the engine already allows (a decision sees only bars up to itself). Later bars cannot change an earlier segment; the tests check this by truncation. A segment whose first decision lacks the strategy's warm-up or funding context is NO RESULT from the engine, not repaired.
+
+**Open positions.** Positions do not carry across segments. A trade open at the end of a segment is not force-closed, is not a completed trade and is not realised PnL. Each segment report carries the engine's `open_position` and `unrealised_mtm_pnl` (gross of exit fee and slippage, section 11.7) and a boundary note.
+
+**Weak segment.** A segment is weak if completed trades are below 30 or realised net PnL is at most 0. A segment without a simulated result is weak too. The flag, its reasons and the weak count stay in the aggregate; pooled figures never replace the per-segment breakdown. Negative performance is not REJECTED (section 11.8).
+
+**Aggregate.** Pooled completed trades and pooled realised net PnL (a plain sum of per-segment values in the engine's 50-digit context; not a compounded equity curve; drawdown is not pooled), counts by engine verdict, the weak-segment count, the number of segments with an unfinished position, and every segment's full engine result. If any segment has no simulated result (a data or input problem, whether the engine says NO RESULT or REJECTED), the pooled counts and PnL are `None`, never zero, and the pooled verdict is NO RESULT.
+
+**Pooled verdict.** NO RESULT / INSUFFICIENT DATA if any segment has no simulated result or pooled completed trades are below 30. Otherwise EXPLORATORY. PASS and any profitability claim are unavailable. The aggregate reports whether pooled completed trades reach 100 as a count indicator only, with the wording that it is not out-of-sample evidence and does not prove an edge.
+
+**Output.** `canonical_json(aggregate)` is deterministic (sorted keys, compact, ASCII, Decimals as exact strings) and carries each segment's engine metrics, counters and identity hashes; trades and equity curves stay on the in-memory segment results. `render_fold_report` prints the per-segment breakdown beside the pooled figures.
+
+**Not done.** No holdout ledger, bootstrap, benchmark, optimisation or search, funding cash flow, persistence of an aggregate, CLI, or auto-splitting.
