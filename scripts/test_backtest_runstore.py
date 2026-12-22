@@ -924,6 +924,31 @@ class SourceIdentityCorrectionsTest(Base):
             with self.subTest(name):
                 self.refused(mutate)
 
+    def set_engine_files(self, b, files):
+        b["result"]["engine_source_files"] = files
+        try:  # internally consistent digest where the scheme allows one; otherwise a bogus one (refused either way)
+            digest = runstore._engine.source_manifest_digest(runstore._engine.ENGINE_SCHEME, [tuple(e) for e in files])
+        except Exception:
+            digest = "0" * 64
+        b["result"]["engine_source_sha256"] = digest
+
+    def test_engine_manifest_must_be_exactly_the_declared_paths(self):
+        paths = runstore._engine.ENGINE_SOURCE_PATHS
+        engine = lambda b: [list(e) for e in b["result"]["engine_source_files"]]
+        cases = {}
+        for i, path in enumerate(paths):
+            cases["omitted " + path] = lambda b, i=i: self.set_engine_files(b, engine(b)[:i] + engine(b)[i + 1:])
+        cases["extra path"] = lambda b: self.set_engine_files(b, sorted(engine(b) + [["zz_extra.py", "a" * 64]]))
+        cases["renamed path"] = lambda b: self.set_engine_files(b, [["aa_" + e[0], e[1]] if k == 0 else e for k, e in enumerate(engine(b))])
+        cases["duplicate"] = lambda b: self.set_engine_files(b, engine(b) + [engine(b)[-1]])
+        cases["unsorted"] = lambda b: self.set_engine_files(b, engine(b)[::-1])
+        cases["empty"] = lambda b: self.set_engine_files(b, [])
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+        stored = load_run(self.root, self.save())  # an ordinary valid v2 record still saves, decodes and loads
+        self.assertEqual((stored.format_version, stored.result), (2, self.result))
+
     def test_storage_manifest_must_be_the_declared_one(self):
         runstore_entry = lambda b: self.comp(b, "storage")["files"][0]
         dsl_entry = lambda b: next(e for e in b["result"]["engine_source_files"] if e[0] == "backtest/dsl.py")

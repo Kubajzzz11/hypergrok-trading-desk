@@ -393,6 +393,12 @@ def _decode_identity(value, result):
         if loader is None or storage is None:
             raise _bad("body.source_identity.components", "dataset_loader and storage are required with an engine source identity")
         engine_files = tuple(tuple(e) for e in result.engine_source_files)
+        # Structural completeness against the declared v2 engine contract: exactly ENGINE_SOURCE_PATHS, in that
+        # canonical order, so a missing, extra, duplicate or unsorted engine entry is refused even when the
+        # manifest digest was recomputed consistently. This reads no local file and does not show that the
+        # stored hashes match current local bytes; only a local comparison does.
+        if tuple(p for p, _ in engine_files) != _engine.ENGINE_SOURCE_PATHS:
+            raise _bad("body.result.engine_source_files", "paths are not the declared engine manifest")
         # Exact relationship, not a path-set check: the loader manifest is precisely the engine entries whose path
         # is a declared loader path (same path AND same digest), with no missing, extra or reordered entry.
         loader_entries = tuple(tuple(e) for e in loader[0])
