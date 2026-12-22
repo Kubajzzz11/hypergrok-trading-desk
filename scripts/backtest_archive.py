@@ -27,16 +27,29 @@ crash leaves at worst unreferenced objects, never a manifest with a dangling ref
 Retention. Nothing is deleted automatically and there is no garbage collection. `delete_object` is not
 implemented and fails closed: it cannot yet prove that no manifest or run record refers to an object.
 
-Platform. Linux local filesystems with dir_fd, O_NOFOLLOW and hard links only. Windows, macOS and network
-filesystems are unsupported (not tested) and refused. Quotas are best effort under concurrent writers.
+Platform. Linux local filesystems with dir_fd, O_NOFOLLOW and hard links only. Windows and macOS are unsupported
+(not tested) and refused. The store root's filesystem type is read with fstatfs and must be on a short allowlist
+of local filesystems (ext2/3/4, xfs, btrfs, f2fs, tmpfs, overlayfs); anything else, including NFS, SMB/CIFS, FUSE
+and an unreadable type, is refused. Overlayfs is accepted by type only: its upper layer is not inspected.
+
+Quotas. Every publication (objects and dataset manifests) runs under one exclusive flock on `.archive.lock` in
+the store root. Inside the lock the store is re-scanned and the quota is checked against the fresh totals, so
+concurrent writers, threads or processes, with distinct digests cannot jointly exceed the byte or object limits.
+This relies on flock working between the writers, which holds for the allowed local filesystems and is not
+guaranteed on network filesystems (refused). Writers that bypass this module are not covered; orphan `.tmp-*`
+files count toward the quota. The lock file is created on the first write, never by read or verify calls.
 """
+import contextlib
+import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,6 +95,12 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _PATH = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+\.[a-z0-9]+")
 _TEMP_PREFIX = ".tmp-"
 _TEMP_ATTEMPTS = 8
+_LOCK_NAME = ".archive.lock"
+_LOCK_TIMEOUT = 30.0
+_LOCAL_FS = {  # statfs f_type magic -> name; an allowlist, so unknown and network types fail closed
+    0xEF53: "ext2/3/4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0xF2F52010: "f2fs",
+    0x01021994: "tmpfs", 0x794C7630: "overlayfs",
+}
 _DIRFD_OPS = (os.open, os.link, os.unlink, os.mkdir, os.stat)  # captured before any test double
 _NOFOLLOW_OPS = (os.link, os.stat)
 _FD_LISTING = os.listdir
@@ -197,6 +216,25 @@ def _require_platform():
     return flags
 
 
+def _filesystem_type(fd):
+    """f_type of the filesystem holding `fd`, via fstatfs(2). Raises ArchiveUnsupportedError if it cannot be read."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(512)
+        if libc.fstatfs(fd, buf) != 0:
+            raise OSError(ctypes.get_errno(), "fstatfs")
+        return int.from_bytes(buf.raw[:ctypes.sizeof(ctypes.c_long)], sys.byteorder) & 0xFFFFFFFF
+    except (OSError, AttributeError, ValueError):
+        raise ArchiveUnsupportedError("root: the filesystem type cannot be determined, so the root is refused") from None
+
+
+def _require_local_filesystem(fd):
+    ftype = _filesystem_type(fd)
+    if ftype not in _LOCAL_FS:
+        raise ArchiveUnsupportedError(f"root: filesystem type 0x{ftype:x} is not an allowed local filesystem "
+                                      "(network, FUSE and unknown filesystems are refused)")
+
+
 def _is_symlink(parent, name):
     try:
         return stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
@@ -234,6 +272,7 @@ def _open_root(root):
                 raise ArchiveRootError(f"root: cannot be opened ({errno.errorcode.get(exc.errno, 'UNKNOWN')})") from None
             os.close(fd)
             fd = nxt
+        _require_local_filesystem(fd)
         return fd
     except BaseException:
         os.close(fd)
@@ -424,14 +463,45 @@ def _publish(dirfd, name, data, max_bytes, reserve):
 # ---- Quotas --------------------------------------------------------------------------------------------------
 
 
+@contextlib.contextmanager
+def _store_lock(rootfd):
+    """Exclusive, cross-process flock on `.archive.lock`, held across a whole publication and its quota check."""
+    try:
+        fd = os.open(_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=rootfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or _is_symlink(rootfd, _LOCK_NAME):
+            raise ArchiveUnsafeError("store lock: is a symlink") from None
+        raise _fs("store lock", exc) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ArchiveUnsafeError("store lock: is not a regular file")
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EINTR):
+                    raise _fs("store lock", exc) from None
+                if time.monotonic() > deadline:
+                    raise ArchiveIOError("store lock: timed out waiting for another writer") from None
+                time.sleep(0.005)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the flock
+
+
 class _Usage:
-    """Bytes and file count already in objects/ and datasets/, scanned once per operation (best effort)."""
+    """Quota check against a fresh scan of objects/ and datasets/. Call `reserve` only while holding _store_lock."""
 
     def __init__(self, rootfd, limits):
-        self.limits, self.bytes, self.count, self.seen = limits, 0, 0, 0
+        self.rootfd, self.limits = rootfd, limits
+
+    def _scan(self):
+        self.bytes, self.count, self.seen = 0, 0, 0
         for top in ("objects", "datasets"):
             try:
-                fd = _open_dir(rootfd, top, top)
+                fd = _open_dir(self.rootfd, top, top)
             except ArchiveMissingError:
                 continue
             try:
@@ -447,7 +517,7 @@ class _Usage:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                continue  # a concurrent writer's temporary file was published or discarded while listing
+                continue
             except OSError as exc:
                 raise _fs(f"{label}/{name}", exc) from None
             if stat.S_ISDIR(info.st_mode):
@@ -465,12 +535,11 @@ class _Usage:
             raise ArchiveQuotaError("store: already over its quota")
 
     def reserve(self, size):
+        self._scan()
         if self.count + 1 > self.limits.max_store_objects:
             raise ArchiveQuotaError(f"store: object quota of {self.limits.max_store_objects} would be exceeded")
         if self.bytes + size > self.limits.max_store_bytes:
             raise ArchiveQuotaError(f"store: byte quota of {self.limits.max_store_bytes} would be exceeded")
-        self.count += 1
-        self.bytes += size
 
 
 # ---- Objects -------------------------------------------------------------------------------------------------
@@ -486,10 +555,10 @@ def _put_object(rootfd, data, usage, max_bytes):
     digest = _sha(data)
     shard = _object_dir(rootfd, digest, create=True)
     try:
-        result = _publish(shard, digest, data, max_bytes, usage.reserve)
+        with _store_lock(rootfd):
+            return _publish(shard, digest, data, max_bytes, usage.reserve)
     finally:
         os.close(shard)
-    return result
 
 
 def _get_object(rootfd, digest, max_bytes, size=None):
@@ -794,7 +863,8 @@ def store_dataset(root, bundle_dir, limits: Limits = DEFAULT_LIMITS) -> DatasetA
             _get_object(rootfd, h, _dataset_limit(n, limits), s)
         datasets = _open_dir(rootfd, "datasets", "datasets", create=True)
         try:
-            outcome = _publish(datasets, bundle_digest + ".json", data, limits.max_manifest_bytes, usage.reserve)
+            with _store_lock(rootfd):
+                outcome = _publish(datasets, bundle_digest + ".json", data, limits.max_manifest_bytes, usage.reserve)
         finally:
             os.close(datasets)
     finally:

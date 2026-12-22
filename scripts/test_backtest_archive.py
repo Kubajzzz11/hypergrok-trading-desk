@@ -7,12 +7,15 @@ record. The store is L1 (byte preservation) evidence: these tests prove nothing 
 import ast
 import errno
 import hashlib
+import fcntl
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -78,7 +81,7 @@ class RoundTripTest(Base):
             self.assertEqual(arc.read_object(self.root, digest), (Path(HERE) / path).read_bytes())
         for entries in (s.engine, s.loader, s.storage):
             self.assertTrue(arc.verify_sources(self.root, entries).verified)
-        self.assertEqual(sorted(os.listdir(self.root)), ["objects"])  # no archive manifest, no runs/ change
+        self.assertEqual(sorted(os.listdir(self.root)), [".archive.lock", "objects"])  # no archive manifest, no runs/ change
 
     def test_archive_module_is_not_part_of_any_source_identity(self):
         names = set(eng.ENGINE_SOURCE_PATHS) | set(eng.STORAGE_SOURCE_PATHS)
@@ -728,8 +731,160 @@ class ConcurrencyTest(Base):
         self.assertTrue(arc.verify_dataset(self.root, results[0].bundle_manifest_sha256).verified)
 
 
+WORKER = """
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import backtest_archive as arc
+root, start, index, max_bytes, max_objects, size = sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+limits = arc.Limits(max_store_bytes=max_bytes, max_store_objects=max_objects)
+while not os.path.exists(start):
+    time.sleep(0.001)
+data = (b"%04d" % index) * (size // 4)
+try:
+    print(arc.put_object(root, data, limits=limits).outcome)
+except arc.ArchiveQuotaError:
+    print("quota")
+"""
+
+
+def tree_usage(root):
+    count = total = 0
+    for top in ("objects", "datasets"):
+        for base, _, names in os.walk(os.path.join(root, top)):
+            for name in names:
+                count += 1
+                total += os.path.getsize(os.path.join(base, name))
+    return count, total
+
+
+@unittest.skipUnless(LINUX, "Linux only")
+class ConcurrentQuotaTest(Base):
+    N = 8
+
+    def run_processes(self, max_bytes, max_objects, size):
+        start = os.path.join(self.tmp.name, "go")
+        procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, HERE, self.root, start, str(i), str(max_bytes), str(max_objects), str(size)],
+                                  stdout=subprocess.PIPE, text=True) for i in range(self.N)]
+        open(start, "w").close()
+        outs = []
+        for proc in procs:
+            out, _ = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0)
+            outs.append(out.strip())
+        return outs
+
+    def test_processes_with_distinct_digests_cannot_exceed_the_byte_quota(self):
+        outs = self.run_processes(max_bytes=100, max_objects=1000, size=40)  # exactly two 40-byte objects fit
+        self.assertEqual(sorted(outs), ["published"] * 2 + ["quota"] * (self.N - 2))
+        self.assertLessEqual(tree_usage(self.root)[1], 100)
+
+    def test_processes_with_distinct_digests_cannot_exceed_the_object_quota(self):
+        outs = self.run_processes(max_bytes=1 << 20, max_objects=3, size=4)
+        self.assertEqual(sorted(outs), ["published"] * 3 + ["quota"] * (self.N - 3))
+        self.assertLessEqual(tree_usage(self.root)[0], 3)
+
+    def test_threads_with_distinct_digests_cannot_exceed_either_quota(self):
+        for limits, expected in ((arc.Limits(max_store_bytes=100), 2), (arc.Limits(max_store_objects=3), 3)):
+            with self.subTest(limits=limits):
+                root = tempfile.mkdtemp(dir=self.tmp.name)
+                barrier, results = threading.Barrier(self.N), []
+
+                def worker(i):
+                    barrier.wait()
+                    try:
+                        results.append(arc.put_object(root, (b"%04d" % i) * 10 if limits.max_store_bytes < 1000 else b"%d" % i, limits=limits).outcome)
+                    except arc.ArchiveQuotaError:
+                        results.append("quota")
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(self.N)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(sorted(results), ["published"] * expected + ["quota"] * (self.N - expected))
+                count, total = tree_usage(root)
+                self.assertLessEqual(count, limits.max_store_objects)
+                self.assertLessEqual(total, limits.max_store_bytes)
+
+    def test_a_held_store_lock_blocks_a_writer_until_released(self):
+        arc.put_object(self.root, b"seed")
+        fd = os.open(os.path.join(self.root, ".archive.lock"), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        done = threading.Event()
+        thread = threading.Thread(target=lambda: (arc.put_object(self.root, b"blocked"), done.set()))
+        thread.start()
+        try:
+            self.assertFalse(done.wait(0.3))
+            self.assertFalse(os.path.exists(self.obj(sha(b"blocked"))))
+        finally:
+            os.close(fd)
+        thread.join(30)
+        self.assertTrue(done.is_set())
+        self.assertEqual(arc.read_object(self.root, sha(b"blocked")), b"blocked")
+
+    def test_lock_wait_times_out_instead_of_hanging(self):
+        arc.put_object(self.root, b"seed")
+        fd = os.open(os.path.join(self.root, ".archive.lock"), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, fd)
+        with patch.object(arc, "_LOCK_TIMEOUT", 0.1), self.assertRaises(arc.ArchiveIOError):
+            arc.put_object(self.root, b"late")
+        self.assertFalse(os.path.exists(self.obj(sha(b"late"))))
+
+    def test_symlinked_or_non_regular_lock_is_refused(self):
+        os.symlink("elsewhere", os.path.join(self.root, ".archive.lock"))
+        with self.assertRaises(arc.ArchiveUnsafeError):
+            arc.put_object(self.root, b"x")
+        os.unlink(os.path.join(self.root, ".archive.lock"))
+        os.mkfifo(os.path.join(self.root, ".archive.lock"))
+        with self.assertRaises(arc.ArchiveUnsafeError):
+            arc.put_object(self.root, b"x")
+
+    def test_read_and_verify_never_create_the_lock(self):
+        arc.put_object(self.root, b"seed")
+        os.unlink(os.path.join(self.root, ".archive.lock"))
+        arc.read_object(self.root, sha(b"seed"))
+        self.assertTrue(arc.check_object(self.root, sha(b"seed")).status == arc.STATUS_VERIFIED)
+        self.assertNotIn(".archive.lock", os.listdir(self.root))
+
+
+@unittest.skipUnless(LINUX, "Linux only")
+class FilesystemTypeTest(Base):
+    REFUSED = {"nfs": 0x6969, "smb": 0x517B, "cifs": 0xFF534D42, "smb2": 0xFE534D42, "fuse": 0x65735546, "fuseblk": 0x65735546 + 1,
+               "ceph": 0x00C36400, "unknown": 0x12345678}
+
+    def test_network_fuse_and_unknown_filesystems_are_refused_before_anything_is_written(self):
+        for name, ftype in self.REFUSED.items():
+            with self.subTest(fs=name), patch.object(arc, "_filesystem_type", return_value=ftype):
+                for call in (lambda: arc.put_object(self.root, b"x"), lambda: arc.read_object(self.root, "0" * 64),
+                             lambda: arc.store_dataset(self.root, self.bundle(False))):
+                    with self.assertRaises(arc.ArchiveUnsupportedError):
+                        call()
+                self.assertEqual(os.listdir(self.root), [])
+
+    def test_allowed_local_types_are_accepted(self):
+        for ftype in arc._LOCAL_FS:
+            with self.subTest(fs=ftype), patch.object(arc, "_filesystem_type", return_value=ftype):
+                arc.put_object(self.root, b"x")
+
+    def test_an_unreadable_filesystem_type_fails_closed(self):
+        with patch("backtest_archive.ctypes.CDLL", side_effect=OSError("no libc")), self.assertRaises(arc.ArchiveUnsupportedError):
+            arc.put_object(self.root, b"x")
+        with patch("backtest_archive.ctypes.CDLL", return_value=object()), self.assertRaises(arc.ArchiveUnsupportedError):
+            arc.put_object(self.root, b"x")
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_the_real_check_reads_this_roots_filesystem_type(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        ftype = arc._filesystem_type(fd)
+        self.assertIsInstance(ftype, int)
+        if ftype not in arc._LOCAL_FS:
+            self.skipTest(f"temp dir is on an unlisted filesystem type 0x{ftype:x}; it is correctly refused")
+
+
 class BoundaryTest(unittest.TestCase):
-    ALLOWED = {"errno", "hashlib", "json", "os", "re", "stat", "sys", "unicodedata", "dataclasses", "pathlib", "typing", "dataset_core", "backtest"}
+    ALLOWED = {"contextlib", "ctypes", "fcntl", "time", "errno", "hashlib", "json", "os", "re", "stat", "sys", "unicodedata", "dataclasses", "pathlib", "typing", "dataset_core", "backtest"}
 
     def test_module_is_stdlib_only_with_no_network_process_or_dynamic_execution(self):
         with open(os.path.join(HERE, "backtest_archive.py"), encoding="utf-8") as handle:
