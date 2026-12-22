@@ -45,7 +45,9 @@ class Stage3RunTest(unittest.TestCase):
         a = {"--bundle": self.bundle, "--strategy": self.root / "strategy.json", "--archive": self.root / "archive",
              "--run-root": self.root / "runs", "--out": self.root / "out", "--initial-equity": "10000",
              "--taker-fee-bps": "4.5", "--score-start-ms": str(parameters(hours=N)["start_ms"] + 60 * 3_600_000), "--score-end-ms": str(parameters(hours=N)["end_ms"]),
-             "--expect-candles": str(N)}
+             "--expect-candles": str(N), "--expect-coin": "ETH", "--expect-network": "mainnet",
+             "--expect-interval": "1h", "--expect-start-ms": str(parameters(hours=N)["start_ms"]),
+             "--expect-end-ms": str(parameters(hours=N)["end_ms"]), "--expect-funding-requested": "false"}
         a.update(over)
         out = []
         for k, v in a.items():
@@ -75,6 +77,38 @@ class Stage3RunTest(unittest.TestCase):
     def test_candle_count_mismatch_is_no_run(self):
         self.assertEqual(stage3_run.main(self.args(**{"--expect-candles": N + 1})), 2)
         self.assertFalse((self.root / "out").exists())
+
+    def assert_rejected_without_side_effects(self, **over):
+        self.assertEqual(stage3_run.main(self.args(**over)), 2)
+        self.assertFalse((self.root / "out").exists())
+        self.assertEqual(list((self.root / "archive").iterdir()), [])
+        self.assertEqual(list((self.root / "runs").iterdir()), [])
+
+    def test_wrong_approved_identity_is_no_run_with_no_side_effects(self):
+        start = parameters(hours=N)["start_ms"]
+        end = parameters(hours=N)["end_ms"]
+        for over in ({"--expect-coin": "BTC"}, {"--expect-network": "testnet"}, {"--expect-interval": "4h"},
+                     {"--expect-start-ms": start + 3_600_000}, {"--expect-end-ms": end - 3_600_000},
+                     {"--expect-funding-requested": "true"}):
+            with self.subTest(**over):
+                self.assert_rejected_without_side_effects(**over)
+
+    def test_complete_same_count_bundle_from_wrong_network_is_rejected(self):
+        other = self.root / "testnet_bundle"
+        other.mkdir()
+        write_bundle(other, parameters(hours=N, network="testnet", base_url="https://api.hyperliquid-testnet.xyz"),
+                     FixtureReader(META, [wave_bar(i) for i in range(N)]))
+        self.bundle = other
+        self.assert_rejected_without_side_effects()
+
+    def test_complete_same_count_bundle_with_funding_is_rejected(self):
+        from test_research_dataset import rate
+        other = self.root / "funding_bundle"
+        other.mkdir()
+        write_bundle(other, parameters(hours=N, with_funding=True),
+                     FixtureReader(META, [wave_bar(i) for i in range(N)], [rate(i) for i in range(N)]))
+        self.bundle = other
+        self.assert_rejected_without_side_effects()
 
     def test_existing_output_directory_is_never_overwritten(self):
         (self.root / "out").mkdir()

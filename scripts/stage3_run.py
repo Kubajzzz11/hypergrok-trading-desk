@@ -89,6 +89,16 @@ def _longest_losing_streak(trades):
     return best
 
 
+def identity_mismatches(prov, a):
+    """Compare the bundle's recorded identity with the approved identity. The loader only checks a bundle against its own
+    manifest, so this is the check that the bundle is the approved one. Runs before any archive, run-store or output write."""
+    checks = (("coin", prov.coin, a.expect_coin), ("dex", prov.dex, None), ("network", prov.network, a.expect_network),
+              ("interval", prov.interval, a.expect_interval), ("start_ms", prov.start_ms, a.expect_start_ms),
+              ("end_ms", prov.end_ms, a.expect_end_ms),
+              ("funding_requested", prov.funding_requested, a.expect_funding_requested == "true"))
+    return [f"{name} is {got!r}, approved {want!r}" for name, got, want in checks if got != want]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bundle", type=Path, required=True, help="saved dataset bundle from scripts/research_dataset.py")
@@ -102,6 +112,12 @@ def main(argv=None):
     p.add_argument("--score-start-ms", type=int, required=True)
     p.add_argument("--score-end-ms", type=int, required=True)
     p.add_argument("--expect-candles", type=int, required=True)
+    p.add_argument("--expect-coin", required=True, help="approved canonical market, e.g. ETH")
+    p.add_argument("--expect-network", required=True, help="approved network, e.g. mainnet")
+    p.add_argument("--expect-interval", required=True, help="approved interval, e.g. 1h")
+    p.add_argument("--expect-start-ms", type=int, required=True, help="approved range start (inclusive)")
+    p.add_argument("--expect-end-ms", type=int, required=True, help="approved range end (exclusive)")
+    p.add_argument("--expect-funding-requested", choices=("true", "false"), required=True)
     a = p.parse_args(argv)
 
     dataset = load_dataset(a.bundle)
@@ -109,7 +125,13 @@ def main(argv=None):
     if prov.status != "complete" or prov.candles_observed != a.expect_candles or len(dataset.bars) != a.expect_candles:
         print(f"NO RUN: dataset status {prov.status}, candles {prov.candles_observed}, expected {a.expect_candles}", file=sys.stderr)
         return 2
+    mismatches = identity_mismatches(prov, a)
+    if mismatches:
+        print("NO RUN: dataset identity differs from the approved experiment: " + "; ".join(mismatches), file=sys.stderr)
+        return 2
     spec = parse_strategy(a.strategy.read_bytes())
+    if a.out.exists():
+        raise FileExistsError(str(a.out))
     arc.store_sources(a.archive)
     arc.store_dataset(a.archive, a.bundle)
     a.out.mkdir(parents=True)
