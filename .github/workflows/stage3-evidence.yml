@@ -20,7 +20,16 @@ concurrency:
   group: stage3-evidence
   cancel-in-progress: false
 jobs:
+  reject_non_main_ref:
+    if: ${{ github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Refuse non-main dispatch
+        run: |
+          echo "::error::This workflow must be dispatched from refs/heads/main. No collection or simulation was started."
+          exit 1
   evidence:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
