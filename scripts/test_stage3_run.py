@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline test for the Stage 3 runner wrapper. Synthetic data only; no network, no trading signal claim."""
+import contextlib
 import csv
+import io
 import json
 import math
 import os
@@ -92,6 +94,37 @@ class Stage3RunTest(unittest.TestCase):
                      {"--expect-funding-requested": "true"}):
             with self.subTest(**over):
                 self.assert_rejected_without_side_effects(**over)
+
+    def test_complete_same_count_bundles_with_wrong_actual_identity_are_rejected(self):
+        """Each bundle is complete, has N candles and passes the loader; only its recorded provenance differs."""
+        from test_research_dataset import HOUR
+        base = parameters(hours=N)
+        cases = {
+            "coin": (parameters(hours=N, coin="BTC"), {"universe": [{"name": "BTC"}]},
+                     [wave_bar(i) for i in range(N)], "s", "BTC"),
+            "interval": (parameters(hours=N, interval="4h", end_ms=base["start_ms"] + 4 * N * HOUR,
+                                    as_of_ms=base["start_ms"] + (4 * N + 1) * HOUR), META,
+                         [bar(i, t=base["start_ms"] + 4 * i * HOUR, T=base["start_ms"] + 4 * (i + 1) * HOUR - 1, i="4h",
+                              o="2000", h="2002", l="1998", c="2000") for i in range(N)], None, None),
+            # With 1h bars a same-count window cannot move only one boundary, so these shift the whole window.
+            "start_ms": (parameters(hours=N, start_ms=base["start_ms"] + HOUR, end_ms=base["end_ms"] + HOUR,
+                                    as_of_ms=base["as_of_ms"] + HOUR), META, [wave_bar(i + 1) for i in range(N)], None, None),
+            "end_ms": (parameters(hours=N, start_ms=base["start_ms"] - HOUR, end_ms=base["end_ms"] - HOUR), META,
+                       [wave_bar(i - 1) for i in range(N)], None, None),
+        }
+        for field, (params, meta, bars, key, val) in cases.items():
+            with self.subTest(field=field):
+                if key:
+                    bars = [dict(b, **{key: val}) for b in bars]
+                other = self.root / f"wrong_{field}_bundle"
+                other.mkdir()
+                write_bundle(other, params, FixtureReader(meta, bars))
+                self.bundle = other
+                # Approved identity arguments are unchanged defaults: ETH, mainnet, 1h, original start/end, no funding.
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assert_rejected_without_side_effects()
+                self.assertIn("dataset identity differs", err.getvalue())
+                self.assertIn(f"{field} is", err.getvalue())
 
     def test_complete_same_count_bundle_from_wrong_network_is_rejected(self):
         other = self.root / "testnet_bundle"
