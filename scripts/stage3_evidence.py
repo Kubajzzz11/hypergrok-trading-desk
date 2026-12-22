@@ -21,6 +21,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MANIFEST_NAME = "MANIFEST.sha256.json"
 MANIFEST_VERSION = 1
+# The only hidden path allowed under the evidence root: the archive store's flock handle (backtest_archive._LOCK_NAME). It
+# is created empty on the first archive write, is never read by archive verification (which reads only objects/ and
+# datasets/), and carries no evidence. It is excluded from the manifest, recorded in `excluded_transient`, and must be an
+# empty regular file if present. Any other hidden path (e.g. an orphan `.tmp-*`) makes manifest generation fail closed,
+# because the upload runs with include-hidden-files: false and would silently drop it.
+TRANSIENT_CONTROL_FILES = ("archive/.archive.lock",)
 
 # The approved Stage 3 experiment (Issue #26). Changing any value is a new experiment decision, not an edit.
 PINNED = {
@@ -91,18 +97,24 @@ def check_confirmation(confirm):
 
 # ---------------------------------------------------------------- manifest
 
+def _hidden(rel):
+    return any(part.startswith(".") for part in rel.split("/"))
+
+
 def build_manifest(root):
     """Deterministic manifest of every regular file under root except the manifest itself. Fails closed on symlinks
     and non-regular entries."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise Refused(f"{root}: evidence root must be a real directory")
-    entries = []
+    entries, excluded = [], []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         for name in dirnames + filenames:
             p = Path(dirpath) / name
             if p.is_symlink():
                 raise Refused(f"{p.relative_to(root)}: symlinks are not allowed in the evidence bundle")
+            if name in dirnames and name.startswith("."):
+                raise Refused(f"{p.relative_to(root).as_posix()}: hidden directories are not allowed in the evidence bundle")
         for name in filenames:
             p = Path(dirpath) / name
             rel = p.relative_to(root).as_posix()
@@ -110,11 +122,18 @@ def build_manifest(root):
                 continue
             if not p.is_file():
                 raise Refused(f"{rel}: not a regular file")
+            if rel in TRANSIENT_CONTROL_FILES:
+                if p.stat().st_size != 0:
+                    raise Refused(f"{rel}: transient lock file is not empty; refusing to drop it silently")
+                excluded.append(rel)
+                continue
+            if _hidden(rel):
+                raise Refused(f"{rel}: hidden file is neither evidence nor an allowed transient lock; upload drops hidden files")
             entries.append({"path": rel, "bytes": p.stat().st_size, "sha256": _sha256(p)})
     entries.sort(key=lambda e: e["path"])
     return {"manifest_version": MANIFEST_VERSION, "algorithm": "sha256",
             "note": "Integrity check only; not authenticity or tamper-proofing. This file is excluded from its own list.",
-            "files": entries}
+            "excluded_transient": sorted(excluded), "files": entries}
 
 
 def write_manifest(root):
@@ -140,6 +159,8 @@ def verify_manifest(root):
     except (ValueError, KeyError, TypeError) as exc:
         return [f"manifest unreadable: {exc}"]
     problems, seen = [], set()
+    if m.get("excluded_transient", []) not in ([], list(TRANSIENT_CONTROL_FILES)):
+        problems.append(f"excluded_transient is not an allowed list: {m.get('excluded_transient')!r}")
     for e in files:
         try:
             rel, size, digest = e["path"], e["bytes"], e["sha256"]
@@ -158,6 +179,8 @@ def verify_manifest(root):
         if rel == MANIFEST_NAME:
             problems.append("manifest lists itself")
             continue
+        if _hidden(rel):
+            problems.append(f"{rel}: hidden path listed in manifest; it is not carried by the upload (legacy manifest or unsafe)")
         p = root.joinpath(*parts)
         if any(root.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
             problems.append(f"{rel}: symlink")
@@ -171,6 +194,9 @@ def verify_manifest(root):
             rel = p.relative_to(root).as_posix()
             if p.is_symlink():
                 problems.append(f"{rel}: symlink present")
+            elif name in filenames and rel in TRANSIENT_CONTROL_FILES and rel not in seen:
+                if p.stat().st_size != 0:
+                    problems.append(f"{rel}: transient lock file is not empty")
             elif name in filenames and rel != MANIFEST_NAME and rel not in seen:
                 problems.append(f"{rel}: present but not in manifest")
     return problems
@@ -318,7 +344,7 @@ def write_index(evidence, status):
              "layout": {"dataset/": "verified bundle exactly as collected", "archive/": "R2 source and dataset archive objects and manifests",
                         "runs/": "v3 run records, one per slippage case", "reports/": "per-case trades.csv, equity_curve.csv, report.txt, summary.json and index.json",
                         "config/": "strategy and effective config", "*.log": "collector, verify and runner output",
-                        "status.json": "final state", MANIFEST_NAME: "SHA-256 of every other file"}}
+                        "status.json": "final state", MANIFEST_NAME: "SHA-256 of every other file; hidden transient lock files are excluded and listed in excluded_transient"}}
     write_json(evidence / "INDEX.json", index)
     readme = [f"# Stage 3 evidence bundle: {status['state']}", "",
               "Historical simulation evidence only. Not a trade approval, not a Risk PASS, not a profitability claim.", "",
