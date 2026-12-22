@@ -544,7 +544,7 @@ class IntegrityTest(Base):
             canonical[:-1] + b',"run_id":"run-' + b"0" * 32 + b'"}': "duplicate key",
             canonical.replace(b'"decisions":', b'"decisions":NaN,"x":', 1): "non-finite",
             canonical.replace(b'"format_version":1', b'"format_version":1.0'): "floating-point",
-            b"[" * 100000 + b"]" * 100000: "must be a JSON object",
+            b"[" * 100000 + b"]" * 100000: None,  # the message differs by Python version: a list root, or too deep
             b'{"format_version":1,"run_id":"run-' + b"0" * 32 + b'","body_sha256":"' + b"0" * 64 + b'","body":' + b"[" * 100000 + b"]" * 100000 + b"}": None,
             b"{" * 100000: None,
         }
