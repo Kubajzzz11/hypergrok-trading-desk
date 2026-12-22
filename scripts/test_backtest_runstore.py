@@ -119,6 +119,46 @@ class RoundTripTest(Base):
         for needle in ("not tamper-proof", "first-read", "not a risk pass", "not a complete source snapshot", "append-only"):
             self.assertIn(needle, text)
 
+    def test_storage_status_is_separate_from_the_engine_g7_status(self):
+        original = self.result.g7_status
+        stored = runstore.store_run(self.root, self.result)
+        raw = json.loads(self.raw(stored.run_id))
+        self.assertEqual(raw["body"]["result"]["g7_status"], original)  # engine evidence is not rewritten
+        self.assertNotIn("durably_stored", original)
+        self.assertEqual(raw["body"]["storage_status"]["status"], "pending_publication")  # a record cannot attest its own publication
+        self.assertNotIn("durably_stored", self.raw(stored.run_id).decode())
+        self.assertNotIn("storage_status", raw["body"]["result"])
+        self.assertEqual(stored.storage_status, "durably_stored")
+        self.assertEqual(stored.result.g7_status, original)
+        loaded = load_run(self.root, stored.run_id)
+        self.assertEqual((loaded.storage_status, loaded.result.g7_status), ("published", original))
+        self.assertEqual(runstore.decode_record(self.raw(stored.run_id)).storage_status, "unverified_bytes")
+        self.assertEqual(self.result.g7_status, original)
+
+    def test_no_durable_status_when_publication_fails(self):
+        run_id = self.save()
+        with self.assertRaises(RunExistsError):
+            runstore.store_run(self.root, self.result)
+        os.unlink(self.path(run_id + ".json"))
+        with patch.object(runstore.os, "fsync", side_effect=OSError(errno.EIO, "x")):
+            with self.assertRaises(RunStoreError):
+                runstore.store_run(self.root, self.result)
+
+    def test_forged_or_missing_storage_status_is_rejected(self):
+        tree = json.loads(self.raw(self.save()))
+        meaning = runstore.STORAGE_RECORD_STATUS["meaning"]
+        forged = ({"status": "durably_stored", "meaning": meaning}, "durably_stored", None, {"status": "pending_publication"})
+        for value in forged + (runstore,):  # `runstore` marks the deleted-field case
+            t = copy.deepcopy(tree)
+            if value is runstore:
+                del t["body"]["storage_status"]
+            else:
+                t["body"]["storage_status"] = value
+            t["body_sha256"] = runstore._sha256_bytes(runstore._canonical_bytes(t["body"]))
+            t["run_id"] = "run-" + t["body_sha256"][:32]
+            with self.assertRaises(RunIntegrityError):
+                runstore.decode_record(runstore._canonical_bytes(t))
+
     def test_serialization_and_run_id_are_deterministic(self):
         other = tempfile.mkdtemp()
         a, b = self.save(), save_run(other, self.result)

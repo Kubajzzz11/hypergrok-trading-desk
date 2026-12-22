@@ -191,7 +191,9 @@ The result carries the full effective config (every value as its complete `str()
 
 ### 11.10 Durable run storage (G-7, `scripts/backtest/runstore.py`)
 
-Maintainer-approved decisions (issue 13): storage lives in `scripts/backtest/runstore.py`; git identity is source-hash evidence only; the record is versioned canonical JSON; there is no CLI. API: `save_run(root, result) -> run_id`, `load_run(root, run_id) -> StoredRun`, `decode_record(bytes)`. The engine API and `G7_STATUS` text are unchanged, so an in-memory result still says storage is a follow-up; the stored record carries its own status.
+Maintainer-approved decisions (issue 13): storage lives in `scripts/backtest/runstore.py`; git identity is source-hash evidence only; the record is versioned canonical JSON; there is no CLI. API: `save_run(root, result) -> run_id`, `load_run(root, run_id) -> StoredRun`, `decode_record(bytes)`. The engine API and `G7_STATUS` text are unchanged, so an in-memory result still says storage is a follow-up. `BacktestResult.g7_status` is the computation-time engine statement and is stored unchanged; it is never rewritten to imply storage happened during the backtest.
+
+**Storage status (separate from `g7_status`).** The persisted body carries `storage_status: {status: "pending_publication", ...}`: a record is written before publication, so it cannot attest its own publication or durability, and a loader rejects any other value. `StoredRun.storage_status` is set by the code path that has the evidence: `decode_record` gives `unverified_bytes`; `load_run` gives `published` (read from a regular file and verified, durability not asserted); only `store_run` (which `save_run` wraps) gives `durably_stored`, after the link, the root fsync and a successful read-back. A failure at any step raises and yields no status.
 
 **Layout.** `<root>/run-<32 hex>.json`, one file per run. `root` must already exist and is never created. `.tmp-*` names are unpublished temporaries: never loaded, never deleted by this module.
 

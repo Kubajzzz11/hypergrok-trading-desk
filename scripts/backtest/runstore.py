@@ -37,7 +37,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from decimal import Decimal
 from typing import Callable, Dict, Optional, Tuple
 
@@ -60,6 +60,17 @@ SOURCE_EVIDENCE = {
     "dataset_bytes_stored": False,
     "replayable_from_record_alone": False,
 }
+# Persisted inside the hashed body. A record is written BEFORE it is published, so it can never attest
+# its own publication or durability; it says so explicitly. `BacktestResult.g7_status` stays the
+# engine's computation-time statement and is never rewritten.
+STORAGE_RECORD_STATUS = {
+    "status": "pending_publication",
+    "meaning": "written before atomic publication; this record cannot attest its own publication or durability",
+}
+# Values of StoredRun.storage_status. Only store_run (publish, root fsync, read-back) yields DURABLY_STORED.
+STATUS_UNVERIFIED_BYTES = "unverified_bytes"  # decode_record: bytes only, no file or publication evidence
+STATUS_PUBLISHED = "published"  # load_run: read from a regular published file and verified; durability not asserted
+STATUS_DURABLY_STORED = "durably_stored"
 STORAGE_LIMITATIONS = (
     "This record is local-file bookkeeping. It is not tamper-proof and cannot prove trusted first-read provenance: anyone who can write the directory can delete a run or rewrite it with consistent hashes.",
     "Append-only behaviour is not enforced. Only accidental overwrite is refused, and only inconsistent edits are detected.",
@@ -98,6 +109,7 @@ class StoredRun:
     git_commit_status: str
     git_commit_reason: str
     storage_limitations: Tuple[str, ...]
+    storage_status: str
 
 
 # ---- Canonical JSON -----------------------------------------------------------------
@@ -329,17 +341,20 @@ def _build_body(result) -> dict:
         "record_kind": RECORD_KIND,
         "result": _encode_result(result),
         "git_commit": dict(GIT_COMMIT),
+        "storage_status": dict(STORAGE_RECORD_STATUS),
         "source_evidence": {**SOURCE_EVIDENCE, "covers": list(SOURCE_EVIDENCE["covers"])},
         "storage_limitations": list(STORAGE_LIMITATIONS),
     }
 
 
 def _decode_body(body):
-    _keys(body, "body", ("record_kind", "result", "git_commit", "source_evidence", "storage_limitations"))
+    _keys(body, "body", ("record_kind", "result", "git_commit", "storage_status", "source_evidence", "storage_limitations"))
     if body["record_kind"] != RECORD_KIND:
         raise _bad("body.record_kind", "unsupported record kind")
     if body["git_commit"] != GIT_COMMIT:
         raise _bad("body.git_commit", "must record the git commit as unavailable")
+    if body["storage_status"] != STORAGE_RECORD_STATUS:
+        raise _bad("body.storage_status", "a persisted record must carry the pending_publication status")
     if body["source_evidence"] != SOURCE_EVIDENCE:
         raise _bad("body.source_evidence", "does not match the source-hash-only evidence statement")
     limits = _list(body["storage_limitations"], "body.storage_limitations", _str)
@@ -391,7 +406,7 @@ def _decode_record(data: bytes, expected_run_id: Optional[str]) -> StoredRun:
     result, limits = _decode_body(envelope["body"])
     if _canonical_bytes(envelope) != data:
         raise _bad("record", "is not byte-for-byte canonical JSON")
-    return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits)
+    return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits, STATUS_UNVERIFIED_BYTES)
 
 
 # ---- Filesystem ---------------------------------------------------------------------
@@ -450,7 +465,7 @@ def _check_run_id(run_id):
         raise RunStoreError("run_id: must match run-<32 lowercase hex digits>")
 
 
-def _load_from(dirfd, run_id) -> StoredRun:
+def _load_from(dirfd, run_id, status=STATUS_PUBLISHED) -> StoredRun:
     name = run_id + ".json"
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
@@ -469,7 +484,7 @@ def _load_from(dirfd, run_id) -> StoredRun:
         raise _fs_error(name, exc) from None
     finally:
         os.close(fd)
-    return decode_record(data, run_id)
+    return replace(decode_record(data, run_id), storage_status=status)
 
 
 def load_run(root, run_id) -> StoredRun:
@@ -515,7 +530,15 @@ def _discard(dirfd, name):
 
 
 def save_run(root, result) -> str:
-    """Store one run under `root` (an existing directory) and return its run id.
+    """Store one run (see store_run) and return its run id."""
+    return store_run(root, result).run_id
+
+
+def store_run(root, result) -> StoredRun:
+    """Store one run under `root` (an existing directory) and return the verified read-back.
+
+    The returned StoredRun has storage_status "durably_stored" only after publication, the root
+    fsync and a successful read-back. Any failure raises, so that status is never produced early.
 
     Never overwrites: an existing entry of any kind at the run's name raises RunExistsError and is
     left untouched. Saving the same result twice is therefore a collision, not an update.
@@ -540,9 +563,9 @@ def save_run(root, result) -> str:
             os.fsync(dirfd)
         except OSError as exc:
             raise RunStoreError(f"{final}: published, but the directory fsync failed ({errno.errorcode.get(exc.errno, 'UNKNOWN')}); durability is unconfirmed") from None
-        stored = _load_from(dirfd, run_id)
-        if stored.run_id != run_id:
+        stored = _load_from(dirfd, run_id, STATUS_DURABLY_STORED)
+        if stored.run_id != run_id or stored.result != result:
             raise RunIntegrityError(f"{final}: read-back does not match the saved run")
-        return run_id
+        return stored
     finally:
         os.close(dirfd)
