@@ -198,6 +198,22 @@ class SizingTest(unittest.TestCase):
         assert_close(self, risk.open_position.notional, F(2000))
         self.assertEqual(risk.open_position.stop_level, D("104.5"))
 
+    def test_risk_to_stop_fraction_uses_the_slipped_fill_for_long_and_short(self):
+        # Contract (docs 11.5): stop-distance fraction = d_s / F, F the slipped entry fill (also the stop reference).
+        # With an ATR stop d_s is independent of F, so d_s / F differs from d_s / open and the test tells them apart.
+        rows = [(100, 102, 98, 100)] * 4 + [(100, 112, 96, 110)] + [(110, 111, 109, 110)] * 3
+        stop = {"atr_multiple": {"window": 3, "multiple": "2"}}  # ATR(3) at decision bar 4 is 8, so d_s = 16
+        sizing = {"risk_to_stop_fraction": "0.01"}
+        long_run = run_backtest(doc(entry_long=close_is(110), stop=stop, sizing=sizing), load(rows), cfg(len(rows), slip="100", fee="0", start=4))
+        short_run = run_backtest(doc(entry_short=close_is(110), stop=stop, sizing=sizing), load(rows), cfg(len(rows), slip="100", fee="0", start=4))
+        for run, fill, stop_level in ((long_run, F("111.1"), F("95.1")), (short_run, F("108.9"), F("124.9"))):
+            pos = run.open_position
+            assert_close(self, pos.entry_price, fill)
+            assert_close(self, pos.stop_level, stop_level)
+            assert_close(self, pos.notional, F(10000) * F("0.01") / (F(16) / fill))  # equity * risk / (d_s / F)
+            assert_close(self, pos.quantity, F(10000) * F("0.01") / F(16))
+            self.assertNotEqual(F(pos.notional), F(10000) * F("0.01") / (F(16) / F(110)))  # not d_s / the raw open
+
     def test_unfundable_entries_are_rejected_not_resized(self):
         too_big = self.entry({"fixed_notional": "10000"})  # notional alone fits, with the entry fee it does not
         self.assertIsNone(too_big.open_position)
@@ -239,7 +255,7 @@ class FailClosedTest(unittest.TestCase):
     def test_bad_or_missing_config_values_give_no_result(self):
         for name, bad in (("initial_equity", 1000), ("initial_equity", 1000.0), ("initial_equity", "1000"), ("initial_equity", D("NaN")),
                           ("initial_equity", D(0)), ("initial_equity", D(-1)), ("initial_equity", None), ("initial_equity", True),
-                          ("taker_fee_bps", D(-1)), ("taker_fee_bps", D(10000)), ("taker_fee_bps", D("Infinity")), ("taker_fee_bps", 5),
+                          ("taker_fee_bps", D(-1)), ("taker_fee_bps", D("Infinity")), ("taker_fee_bps", 5),
                           ("slippage_bps", D(-1)), ("slippage_bps", D(10000)), ("slippage_bps", None), ("slippage_bps", 1.5),
                           ("score_start_ms", None), ("score_start_ms", -1), ("score_start_ms", 1.0), ("score_start_ms", True),
                           ("score_end_ms", "x"), ("score_end_ms", None), ("score_end_ms", START + HOUR)):
@@ -247,6 +263,17 @@ class FailClosedTest(unittest.TestCase):
             self.assertEqual(result.verdict, NO_RESULT, (name, bad))
             self.assertEqual((result.trades, result.decisions, result.metrics), ((), 0, ()), (name, bad))
             self.assertIsNone(result.config_sha256)
+
+    def test_fee_has_no_upper_bound_but_slippage_stays_below_100_percent(self):
+        for fee in (D(10000), D(50000)):
+            result = self.run_with(taker_fee_bps=fee)
+            self.assertIsNotNone(result.config_sha256, fee)  # a valid config
+            self.assertFalse(any("must be" in r for r in result.reasons), (fee, result.reasons))
+            self.assertEqual(result.counter("entries_filled"), 0)  # the entry fee cannot be funded, so it is rejected, not resized
+            self.assertGreaterEqual(result.counter("entries_rejected"), 1)
+        self.assertIsNone(self.run_with(slippage_bps=D(10000)).config_sha256)
+        self.assertIn("zero or negative", self.run_with(slippage_bps=D(10000)).reasons[0])
+        self.assertIsNotNone(self.run_with(taker_fee_bps=D(0), slippage_bps=D(0)).config_sha256)  # zero only when supplied
 
     def test_config_is_required_and_has_no_defaults(self):
         with self.assertRaises(TypeError):
@@ -303,26 +330,56 @@ class FailClosedTest(unittest.TestCase):
         self.assertEqual(run_backtest(offset_zero, self.data, cfg(8)).verdict, NO_RESULT)  # offset 0 still reads funding
 
     def test_funding_cross_needs_the_previous_decision_funding_too(self):
-        cross = doc(entry_long={"cross_above": [{"funding_rate": {"offset": 0}}, {"const": "0"}]})
-        funded = load(self.rows, funding_hours=8)
-        # first scoring decision is bar 1 (START + 2h); the previous decision is bar 0 (START + 1h).
-        # A record at START + 90min is visible to the first decision but not to the previous one.
-        late = dataclasses.replace(funded, funding=(eng.FundingRecord(START + HOUR + HOUR // 2, D("0.0001")),))
-        result = run_backtest(cross, late, cfg(8, start=2))
+        funded = load(self.rows, funding_hours=8)  # a complete hourly schedule: record i at START + i hours
+        # The decision of bar b is at START + (b + 1) hours and sees records 0..b; the previous decision sees 0..b-1.
+        # With offset 2 and the first decision at bar 2, the current decision has 3 records but the previous has 2.
+        cross = doc(entry_long={"cross_above": [{"funding_rate": {"offset": 2}}, {"const": "0"}]})
+        result = run_backtest(cross, funded, cfg(8, start=3))
         self.assertEqual(result.verdict, NO_RESULT)
         self.assertEqual(result.decisions, 0)
         self.assertIn("previous decision", result.reasons[0])
-        # the same record one half hour earlier is visible to both decisions: the run proceeds
-        early = dataclasses.replace(funded, funding=(eng.FundingRecord(START + HOUR // 2, D("0.0001")),))
-        ok = run_backtest(cross, early, cfg(8, start=2))
+        ok = run_backtest(cross, funded, cfg(8, start=4))  # one decision later both decisions have enough records
         self.assertNotIn("previous decision", " ".join(ok.reasons))
         self.assertGreater(ok.decisions, 0)
         # a funding read that is not under a cross keeps the plain rule and does not demand the previous record
-        plain = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "0"}]})
-        self.assertGreater(run_backtest(plain, late, cfg(8, start=2)).decisions, 0)
+        plain = doc(entry_long={"gt": [{"funding_rate": {"offset": 2}}, {"const": "0"}]})
+        self.assertGreater(run_backtest(plain, funded, cfg(8, start=3)).decisions, 0)
         # reached through a named expression, the cross rule still applies
-        named = doc(entry_long={"ref": "x"}, define={"x": {"cross_below": [{"funding_rate": {"offset": 0}}, {"const": "1"}]}})
-        self.assertEqual(run_backtest(named, late, cfg(8, start=2)).verdict, NO_RESULT)
+        named = doc(entry_long={"ref": "x"}, define={"x": {"cross_below": [{"funding_rate": {"offset": 2}}, {"const": "1"}]}})
+        self.assertEqual(run_backtest(named, funded, cfg(8, start=3)).verdict, NO_RESULT)
+
+    def tampered_funding(self, funding, expected=None):
+        funded = load(self.rows, funding_hours=8)
+        prov = funded.provenance
+        if expected is not None:
+            prov = dataclasses.replace(prov, funding_expected=expected, funding_observed=expected)
+        return dataclasses.replace(funded, funding=tuple(funding), provenance=prov)
+
+    def test_incomplete_or_misaligned_funding_schedule_is_no_result_when_funding_is_read(self):
+        reads = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "-1"}]})  # true whenever it can be read
+        base = list(load(self.rows, funding_hours=8).funding)
+        good = run_backtest(reads, self.tampered_funding(base), cfg(8, start=2))
+        self.assertGreater(good.decisions, 0)
+        self.assertGreater(good.counter("entries_filled") + good.counter("entries_rejected"), 0)  # the rule really evaluates true
+        cases = {
+            "gap inside the interval, provenance still claims 8": (base[:5] + base[6:], None),
+            "gap inside the interval, provenance counts rewritten to 7": (base[:5] + base[6:], 7),
+            "last record removed": (base[:-1], 7),
+            "hour 4 doubled and hour 5 missing": (base[:5] + [eng.FundingRecord(base[4].time_ms + 1, base[4].rate)] + base[6:], None),
+            "record shifted into the previous hour": (base[:5] + [eng.FundingRecord(base[5].time_ms - HOUR // 2, base[5].rate)] + base[6:], None),
+            "extra record inside hour 0": (base[:1] + [eng.FundingRecord(base[0].time_ms + 1, base[0].rate)] + base[1:], None),
+        }
+        for label, (funding, expected) in cases.items():
+            result = run_backtest(reads, self.tampered_funding(funding, expected), cfg(8, start=2))
+            self.assertEqual(result.verdict, NO_RESULT, label)
+            self.assertEqual((result.decisions, result.trades, result.simulated_bars), (0, (), 0), label)  # nothing was evaluated
+            self.assertEqual(result.counter("null_evaluations"), 0, label)
+            self.assertIn("funding", result.reasons[0], label)
+
+    def test_funding_completeness_is_only_demanded_when_funding_is_read(self):
+        base = list(load(self.rows, funding_hours=8).funding)
+        broken = self.tampered_funding(base[:5] + base[6:])
+        self.assertGreater(run_backtest(doc(entry_long=ALWAYS), broken, cfg(8, start=2)).decisions, 0)
 
     def test_arithmetic_or_evaluator_failure_fails_closed(self):
         with patch.object(eng, "evaluate", side_effect=eng.EvalError("x", "boom")):

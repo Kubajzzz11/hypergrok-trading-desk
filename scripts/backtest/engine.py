@@ -67,6 +67,7 @@ _ZERO = Decimal(0)
 _ONE = Decimal(1)
 _TEN_THOUSAND = Decimal(10000)
 _HUNDRED = Decimal(100)
+_HOUR_MS = 3_600_000
 
 
 # ---- Inputs -------------------------------------------------------------------------
@@ -98,8 +99,12 @@ def _config_problems(config) -> List[str]:
             problems.append(f"{name} must be a finite Decimal")
         elif name == "initial_equity" and value <= 0:
             problems.append("initial_equity must be greater than 0")
-        elif low is not None and not (low <= value < _TEN_THOUSAND):
-            problems.append(f"{name} must be at least 0 and below 10000")
+        elif name == "taker_fee_bps" and value < 0:
+            # No upper bound: an entry whose notional plus fee exceeds equity is rejected by the funding check.
+            problems.append("taker_fee_bps must be at least 0")
+        elif name == "slippage_bps" and not (0 <= value < _TEN_THOUSAND):
+            # Narrow mathematical bound: a sell fill is reference * (1 - s), which is zero or negative at 10000 bps or more.
+            problems.append("slippage_bps must be at least 0 and below 10000 (a sell fill at or above 100% slippage would be zero or negative)")
     for name, value in (("score_start_ms", config.score_start_ms), ("score_end_ms", config.score_end_ms)):
         if not _is_int(value) or value < 0 or value > MAX_MS:
             problems.append(f"{name} must be a non-negative integer of UTC milliseconds")
@@ -340,6 +345,7 @@ class _Sim:
         self.spec, self.config = spec, config
         self.bars: Tuple[Bar, ...] = dataset.bars
         self.funding: Tuple[FundingRecord, ...] = tuple(sorted(dataset.funding, key=lambda r: r.time_ms))
+        self.provenance = dataset.provenance
         self.times = tuple(r.time_ms for r in self.funding)
         self.fee = _div(config.taker_fee_bps, _TEN_THOUSAND)
         self.slip = _div(config.slippage_bps, _TEN_THOUSAND)
@@ -368,6 +374,30 @@ class _Sim:
     def decision_time(self, i: int) -> int:
         return self.bars[i].close_time_ms + 1
 
+    def funding_schedule_problem(self) -> Optional[str]:
+        """Fail closed unless funding is the complete hourly sequence for [start_ms, end_ms).
+
+        Checked independently of the loader, only when the strategy reads funding_rate, because the
+        engine accepts a caller-supplied LoadedDataset. Any gap or misalignment gives NO RESULT, so a
+        missing observation is never evaluated as a false rule or a silent null.
+        """
+        prov, funding = self.provenance, self.funding
+        if not prov.funding_requested:
+            return "the strategy reads funding_rate but the dataset did not request funding (no zero-fill)"
+        start, end = prov.start_ms, prov.end_ms
+        if not (_is_int(start) and _is_int(end)) or end <= start or (end - start) % _HOUR_MS:
+            return "dataset coverage [start_ms, end_ms) is not a whole number of UTC hours; funding completeness cannot be verified"
+        expected = (end - start) // _HOUR_MS
+        if not (prov.funding_expected == expected == prov.funding_observed == len(funding)):
+            return (f"funding counts disagree: coverage needs {expected} hourly records, provenance says expected "
+                    f"{prov.funding_expected} and observed {prov.funding_observed}, the dataset holds {len(funding)} (no zero-fill)")
+        for index, record in enumerate(funding):
+            if record.time_ms // _HOUR_MS * _HOUR_MS != start + index * _HOUR_MS:
+                return f"funding record {index} is not in UTC hour {index} of the dataset coverage; an hour is missing, doubled or misaligned (no zero-fill)"
+            if record.rate is None:
+                return f"funding record {index} has no rate (no zero-fill)"
+        return None
+
     def window(self) -> Tuple[int, int]:
         """First and last decision bar indices inside [start, end), or raise ValueError with reasons."""
         c, bars = self.config, self.bars
@@ -387,13 +417,17 @@ class _Sim:
         if first < self.spec.bar_lookback:
             raise ValueError(f"the first decision is bar {first}; the strategy needs {self.spec.bar_lookback} earlier bars (warm-up). Start the scoring interval later")
         if self.max_funding_offset is not None:
+            problem = self.funding_schedule_problem()
+            if problem:
+                raise ValueError(problem)
             needed = self.max_funding_offset + 1
             available = bisect_left(self.times, self.decision_time(first))
             if available < needed:
                 raise ValueError(f"the strategy reads funding_rate at offset {self.max_funding_offset} but only {available} funding records precede the first decision (need {needed}, no zero-fill)")
         if self.max_cross_funding_offset is not None:
             needed = self.max_cross_funding_offset + 1
-            available = bisect_left(self.times, self.decision_time(first - 1))
+            # With no earlier bar there is no previous decision at all: nothing is available (never index -1).
+            available = bisect_left(self.times, self.decision_time(first - 1)) if first > 0 else 0
             if available < needed:
                 raise ValueError(f"the strategy compares funding_rate at offset {self.max_cross_funding_offset} in a cross, which also reads the previous decision, but only {available} funding records precede it (need {needed}, no zero-fill)")
         return first, last
