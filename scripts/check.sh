@@ -135,6 +135,7 @@ python3 scripts/test_backtest_engine.py
 python3 scripts/test_backtest_runstore.py
 python3 scripts/test_backtest_archive.py
 python3 scripts/test_stage3_run.py
+python3 scripts/test_stage3_evidence.py
 python3 scripts/test_backtest_pout_golden.py
 python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py
