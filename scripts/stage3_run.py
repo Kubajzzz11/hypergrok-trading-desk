@@ -28,6 +28,24 @@ EXTRA_LIMITATIONS = (
     "No holdout exists, so this is not out-of-sample evidence.",
     "Initial equity is hypothetical accounting only, not real capital.",
 )
+# The engine's Stage 1 text (engine.LIMITATIONS and engine.G7_STATUS) is written before any storage happens and is kept
+# unchanged in the run record. Stage 3 reports a stored and read-back run, so those two stale statements are replaced here,
+# in generated reports only. The engine, its source hash and the stored run records are not touched.
+STALE_G7_MARKERS = ("G-7 is not fully satisfied", "G-7: run evidence returned in memory only")
+STAGE3_G7_LIMITATIONS = (
+    "Hashes show internal consistency only.",
+    "durably_stored means only that this run record was published, fsynced and read back in the CI runner's local directory. "
+    "It is not long-term retention, an independent copy, tamper resistance or replayability.",
+    "archive_verified_l1 means only that the source and dataset objects named by the record were re-hashed in the supplied "
+    "archive and matched (L1). No replay was attempted, hashes do not establish authenticity, and there is no signature or "
+    "external timestamp.",
+    "The run record does not contain a verified Git commit identity. status.json github_sha, where present, is "
+    "environment-supplied; it is not bound to the run record and not verified against the checked-out tree.",
+    "The GitHub Actions artifact is retained for 90 days, not permanently.",
+)
+G7_REPORT_LINE = ("G-7 (Stage 3 evidence status): run record stored locally and read back (local scope only); archive "
+                  "references re-hashed at L1 only; not replayed, not authenticated, no Git commit in the record; the "
+                  "Actions artifact is retained for 90 days. See the Stage 3 evidence limitation lines above.")
 TRADE_FIELDS = ("n", "side", "entry_decision_bar", "entry_bar_open_time_ms", "entry_reference", "entry_fill", "quantity",
                 "notional", "stop_level", "exit_bar_close_time_ms", "exit_reason", "exit_reference", "exit_fill",
                 "entry_fee", "exit_fee", "total_fees", "slippage_cost", "gross_pnl", "net_pnl", "bars_held", "stop_gap",
@@ -36,6 +54,20 @@ TRADE_FIELDS = ("n", "side", "entry_decision_bar", "entry_bar_open_time_ms", "en
 
 def _decimal(text):
     return Decimal(text)
+
+
+def stage3_limitations(result):
+    """Engine limitations without the stale G-7 sentence, plus the Stage 3 evidence statements."""
+    kept = [x for x in result.limitations if STALE_G7_MARKERS[0] not in x]
+    return kept + list(STAGE3_G7_LIMITATIONS) + list(EXTRA_LIMITATIONS)
+
+
+def stage3_report_text(result):
+    lines = [x for x in render_report(result).split("\n") if not any(m in x for m in STALE_G7_MARKERS)]
+    footer = lines.pop()  # the engine's fixed closing disclaimer stays last among engine lines
+    lines += [f"Stage 3 evidence limitation: {x}" for x in STAGE3_G7_LIMITATIONS]
+    lines += [G7_REPORT_LINE, footer]
+    return "\n".join(lines) + "\n" + "\n".join(f"Stage 3 limitation: {x}" for x in EXTRA_LIMITATIONS)
 
 
 def write_case(out_dir, result, stored):
@@ -72,10 +104,10 @@ def write_case(out_dir, result, stored):
         "total_fees": str(sum((t.entry_fee + t.exit_fee for t in result.trades), Decimal(0))),
         "slippage_cost_completed_trades": str(sum((t.slippage_cost for t in result.trades), Decimal(0))),
         "losing_streak_longest": _longest_losing_streak(result.trades),
-        "limitations": list(result.limitations) + list(EXTRA_LIMITATIONS),
+        "limitations": stage3_limitations(result),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    text = render_report(result) + "\n" + "\n".join(f"Stage 3 limitation: {x}" for x in EXTRA_LIMITATIONS)
+    text = stage3_report_text(result)
     text += f"\nRun record: {stored.run_id} ({stored.storage_status}, format_version {stored.format_version})\n"
     (out_dir / "report.txt").write_text(text)
     return summary
