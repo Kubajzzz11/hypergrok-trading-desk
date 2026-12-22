@@ -5,7 +5,7 @@ network, no child process, no credential or env-var read, no eval or dynamic imp
 object deserialisation (JSON data only). It places no order and a stored run is evidence only: it is not a Risk PASS, not trade
 approval and not proof of profitability or of future performance.
 
-Layout and format (format_version 1)
+Layout and format (format_version 2; version 1 records are still decoded exactly as written, never rewritten)
     <root>/run-<32 lowercase hex>.json   one canonical JSON file per run, no other file is read
     <root>/.tmp-*                        an unpublished temporary name; never loaded, never deleted
 
@@ -27,7 +27,7 @@ delete a run, or replace it with a different record whose hashes are recomputed 
 this module cannot detect that. Hashes show internal consistency only and cannot establish
 trusted first-read provenance (G-5). Append-only behaviour is not enforceable on a local
 filesystem. Parent directories of the root are not checked for symlinks. The record keeps source
-hashes for the documented engine files only. It is not a source snapshot and does not contain the
+hashes for the documented manifests only (engine, dataset loader, storage; section 11.11). It is not a source snapshot and does not contain the
 dataset bytes, so a run is not replayable from the record alone. The git commit is recorded as
 unavailable: no child process may be started in Stage 1.
 """
@@ -41,9 +41,12 @@ from dataclasses import asdict, dataclass, fields, replace
 from decimal import Decimal
 from typing import Callable, Dict, Optional, Tuple
 
-from backtest.engine import SOURCE_FILES, BacktestResult, OpenPosition, Trade
+from backtest import engine as _engine
+from backtest.engine import BacktestResult, OpenPosition, Trade
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # what save writes
+SUPPORTED_VERSIONS = (1, 2)  # what load decodes. Version 1 is decoded exactly as before and is never rewritten.
+LEGACY_SCHEME = "legacy-v1"
 RECORD_KIND = "hypergrok.backtest.run"
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 RUN_ID_PATTERN = re.compile(r"^run-[0-9a-f]{32}$")
@@ -53,12 +56,22 @@ _TEMP_ATTEMPTS = 8
 _DIRFD_OPS = (os.open, os.link, os.unlink)  # the platform capabilities that are checked, captured before any test double
 
 GIT_COMMIT = {"status": "unavailable", "reason": "child processes are prohibited in Stage 1, so the git commit cannot be read"}
-SOURCE_EVIDENCE = {
+# format_version 1 evidence statement, decoded exactly as it was written. Never edit.
+SOURCE_EVIDENCE_V1 = {
     "kind": "source_hashes_only",
-    "covers": list(SOURCE_FILES),
+    "covers": list(_engine.LEGACY_SOURCE_FILES),
     "complete_source_snapshot": False,
     "dataset_bytes_stored": False,
     "replayable_from_record_alone": False,
+}
+# format_version 2: the source identity is a set of separate, explicit manifests (see `source_identity`).
+SOURCE_EVIDENCE_V2 = {
+    "kind": "source_hashes_only",
+    "complete_source_snapshot": False,
+    "dataset_bytes_stored": False,
+    "replayable_from_record_alone": False,
+    "identity_is_not_replayability": True,
+    "hashes_are_not_tamper_proof": True,
 }
 # Persisted inside the hashed body. A record is written BEFORE it is published, so it can never attest
 # its own publication or durability; it says so explicitly. `BacktestResult.g7_status` stays the
@@ -110,6 +123,8 @@ class StoredRun:
     git_commit_reason: str
     storage_limitations: Tuple[str, ...]
     storage_status: str
+    source_scheme: str = LEGACY_SCHEME  # "legacy-v1" (four files, no domain tag) or the v2 engine scheme
+    source_components: Tuple[Tuple[str, str], ...] = ()  # (component name, sha256) for v2; empty for legacy-v1
 
 
 # ---- Canonical JSON -----------------------------------------------------------------
@@ -286,7 +301,7 @@ def _record(kinds, cls):
 _RESULT_FIELDS = tuple(f.name for f in fields(BacktestResult))
 
 
-def _decode_result(value, path="body.result") -> BacktestResult:
+def _decode_result(value, path="body.result", legacy=False) -> BacktestResult:
     _keys(value, path, _RESULT_FIELDS)
     p = lambda name: f"{path}.{name}"  # noqa: E731
     pairs_ss = _pair(_str, _str)
@@ -314,11 +329,11 @@ def _decode_result(value, path="body.result") -> BacktestResult:
         "limitations": _list(value["limitations"], p("limitations"), _str),
         "g7_status": _str(value["g7_status"], p("g7_status")),
     }
-    _consistency(out, path)
+    _consistency(out, path, legacy)
     return BacktestResult(**out)
 
 
-def _consistency(r, path):
+def _consistency(r, path, legacy=False):
     """Internal consistency of the identity hashes. This is bookkeeping, not tamper-proofing."""
     if r["strategy_sha256"] is not None:
         if r["strategy_content"] is None or _sha256_bytes(r["strategy_content"].encode("utf-8")) != r["strategy_sha256"]:
@@ -331,9 +346,72 @@ def _consistency(r, path):
     if (digest is None) != (not files):
         raise _bad(f"{path}.engine_source_sha256", "must be present exactly when engine_source_files is not empty")
     if digest is not None:
-        joined = "".join(f"{n}\0{h}\n" for n, h in files)
-        if _sha256_bytes(joined.encode("utf-8")) != digest:
+        if legacy:  # the original formula, original order, original bytes
+            expected = _engine.legacy_source_digest(files)
+        else:
+            try:
+                expected = _engine.source_manifest_digest(_engine.ENGINE_SCHEME, files)
+            except ValueError as exc:
+                raise _bad(f"{path}.engine_source_files", str(exc)) from None
+        if expected != digest:
             raise _bad(f"{path}.engine_source_sha256", "does not match the SHA-256 of engine_source_files")
+
+
+def _component(value, path, scheme, engine_files):
+    if value is None:
+        return None
+    _keys(value, path, ("scheme", "files", "sha256"))
+    if value["scheme"] != scheme:
+        raise RunUnsupportedError(f"{path}.scheme: unsupported source identity scheme")
+    files = _list(value["files"], f"{path}.files", _pair(_str, _hash))
+    digest = _hash(value["sha256"], f"{path}.sha256")
+    if not files:
+        raise _bad(f"{path}.files", "must not be empty")
+    try:
+        expected = _engine.source_manifest_digest(scheme, files)
+    except ValueError as exc:
+        raise _bad(f"{path}.files", str(exc)) from None
+    if expected != digest:
+        raise _bad(f"{path}.sha256", "does not match the SHA-256 of files")
+    return files, digest
+
+
+def _decode_identity(value, result):
+    """v2 `source_identity`: verified against the result's engine manifest. Returns ((loader), (storage))."""
+    _keys(value, "body.source_identity", ("scheme", "components"))
+    if value["scheme"] != _engine.ENGINE_SCHEME:
+        raise RunUnsupportedError("body.source_identity.scheme: unsupported source identity scheme")
+    comps = value["components"]
+    _keys(comps, "body.source_identity.components", ("dataset_loader", "storage"))
+    loader = _component(comps["dataset_loader"], "body.source_identity.components.dataset_loader", _engine.LOADER_SCHEME, None)
+    storage = _component(comps["storage"], "body.source_identity.components.storage", _engine.STORAGE_SCHEME, None)
+    if result.engine_source_sha256 is None:
+        if loader is not None or storage is not None:
+            raise _bad("body.source_identity.components", "must be null when the engine source identity is absent")
+    else:
+        if loader is None or storage is None:
+            raise _bad("body.source_identity.components", "dataset_loader and storage are required with an engine source identity")
+        engine_files = set(result.engine_source_files)
+        if not set(loader[0]) <= engine_files:
+            raise _bad("body.source_identity.components.dataset_loader.files", "must be entries of engine_source_files")
+        if set(loader[0]) & set(storage[0]) or {p for p, _ in storage[0]} & {p for p, _ in result.engine_source_files}:
+            raise _bad("body.source_identity.components.storage.files", "storage files must not be part of the engine identity")
+    return loader, storage
+
+
+def _build_identity(result) -> dict:
+    if result.engine_source_sha256 is None:
+        return {"scheme": _engine.ENGINE_SCHEME, "components": {"dataset_loader": None, "storage": None}}
+    if tuple(p for p, _ in result.engine_source_files) != _engine.ENGINE_SOURCE_PATHS:
+        raise RunStoreError("result.engine_source_files: not the current engine source manifest; nothing was stored")
+    lfiles, ldigest = _engine.loader_sources(result.engine_source_files)
+    try:
+        sfiles, sdigest = _engine.storage_sources()
+    except OSError:
+        raise RunStoreError("storage source identity: the storage module could not be hashed; nothing was stored") from None
+    return {"scheme": _engine.ENGINE_SCHEME, "components": {
+        "dataset_loader": {"scheme": _engine.LOADER_SCHEME, "files": [list(e) for e in lfiles], "sha256": ldigest},
+        "storage": {"scheme": _engine.STORAGE_SCHEME, "files": [list(e) for e in sfiles], "sha256": sdigest}}}
 
 
 def _build_body(result) -> dict:
@@ -342,25 +420,30 @@ def _build_body(result) -> dict:
         "result": _encode_result(result),
         "git_commit": dict(GIT_COMMIT),
         "storage_status": dict(STORAGE_RECORD_STATUS),
-        "source_evidence": {**SOURCE_EVIDENCE, "covers": list(SOURCE_EVIDENCE["covers"])},
+        "source_evidence": dict(SOURCE_EVIDENCE_V2),
+        "source_identity": _build_identity(result),
         "storage_limitations": list(STORAGE_LIMITATIONS),
     }
 
 
-def _decode_body(body):
-    _keys(body, "body", ("record_kind", "result", "git_commit", "storage_status", "source_evidence", "storage_limitations"))
+def _decode_body(body, version=FORMAT_VERSION):
+    legacy = version == 1
+    names = ("record_kind", "result", "git_commit", "storage_status", "source_evidence", "storage_limitations")
+    _keys(body, "body", names if legacy else names[:5] + ("source_identity",) + names[5:])
     if body["record_kind"] != RECORD_KIND:
         raise _bad("body.record_kind", "unsupported record kind")
     if body["git_commit"] != GIT_COMMIT:
         raise _bad("body.git_commit", "must record the git commit as unavailable")
     if body["storage_status"] != STORAGE_RECORD_STATUS:
         raise _bad("body.storage_status", "a persisted record must carry the pending_publication status")
-    if body["source_evidence"] != SOURCE_EVIDENCE:
+    if body["source_evidence"] != (SOURCE_EVIDENCE_V1 if legacy else SOURCE_EVIDENCE_V2):
         raise _bad("body.source_evidence", "does not match the source-hash-only evidence statement")
     limits = _list(body["storage_limitations"], "body.storage_limitations", _str)
     if not limits:
         raise _bad("body.storage_limitations", "must not be empty")
-    return _decode_result(body["result"]), limits
+    result = _decode_result(body["result"], legacy=legacy)
+    identity = None if legacy else _decode_identity(body["source_identity"], result)
+    return result, limits, identity
 
 
 def _encode_record(result) -> Tuple[str, bytes]:
@@ -391,7 +474,7 @@ def _decode_record(data: bytes, expected_run_id: Optional[str]) -> StoredRun:
     if "format_version" not in envelope:
         raise _bad("record", "missing field 'format_version'")
     version = envelope["format_version"]
-    if not isinstance(version, int) or isinstance(version, bool) or version != FORMAT_VERSION:
+    if not isinstance(version, int) or isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
         raise RunUnsupportedError("record.format_version: unsupported version")
     _keys(envelope, "record", ("format_version", "run_id", "body_sha256", "body"))
     run_id, digest = _str(envelope["run_id"], "record.run_id"), _hash(envelope["body_sha256"], "record.body_sha256")
@@ -403,10 +486,47 @@ def _decode_record(data: bytes, expected_run_id: Optional[str]) -> StoredRun:
         raise _bad("record.body_sha256", "does not match the SHA-256 of the body")
     if run_id != "run-" + digest[:32]:
         raise _bad("record.run_id", "is not derived from body_sha256")
-    result, limits = _decode_body(envelope["body"])
+    result, limits, identity = _decode_body(envelope["body"], version)
     if _canonical_bytes(envelope) != data:
         raise _bad("record", "is not byte-for-byte canonical JSON")
-    return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits, STATUS_UNVERIFIED_BYTES)
+    scheme = LEGACY_SCHEME if identity is None else _engine.ENGINE_SCHEME
+    comps = () if identity is None else (("dataset_loader", identity[0]), ("storage", identity[1]))
+    return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits, STATUS_UNVERIFIED_BYTES,
+                     scheme, tuple((n, c[1]) for n, c in comps if c is not None))
+
+
+def compare_local_source(stored: StoredRun) -> Tuple[str, ...]:
+    """Compare the stored source hashes with the source files on disk now. Returns one line per difference.
+
+    An empty tuple means the local files match the hashes the run recorded. It does not mean the run is
+    valid, tamper-free or replayable, and a difference does not make the record invalid: it only says the
+    local source is not the source that produced this run. Pure reads of the explicit listed files.
+    """
+    result = stored.result
+    expected = [(p if stored.source_scheme != LEGACY_SCHEME else "backtest/" + p, h) for p, h in result.engine_source_files]
+    comps = {}
+    if stored.source_scheme != LEGACY_SCHEME:
+        comps = {"dataset_loader": _engine.LOADER_SOURCE_PATHS, "storage": _engine.STORAGE_SOURCE_PATHS}
+    problems = []
+    for path, recorded in expected:
+        try:
+            (_, local), = _engine.read_source_entries((path,))
+        except (OSError, ValueError):
+            problems.append(f"{path}: unreadable or not a regular local file")
+            continue
+        if local != recorded:
+            problems.append(f"{path}: local bytes differ from the recorded hash")
+    if stored.source_scheme != LEGACY_SCHEME:
+        for name, recorded in stored.source_components:
+            try:
+                files = _engine.read_source_entries(comps[name])
+                local = _engine.source_manifest_digest(_engine.LOADER_SCHEME if name == "dataset_loader" else _engine.STORAGE_SCHEME, files)
+            except (OSError, ValueError):
+                problems.append(f"{name}: local files unreadable")
+                continue
+            if local != recorded:
+                problems.append(f"{name}: local component digest differs from the recorded digest")
+    return tuple(problems)
 
 
 # ---- Filesystem ---------------------------------------------------------------------
