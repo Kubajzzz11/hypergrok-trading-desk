@@ -469,7 +469,7 @@ class StaticImportChecks(unittest.TestCase):
     #   - `pathlib` may only be imported as `from pathlib import Path`, and `Path` may only be called
     #     on `__file__`; the `/` operator may only join a name, never a literal path;
     #   - extra path-writing, deleting and introspection attributes are rejected, as is any `.open(...)` call.
-    PER_FILE_IMPORTS = {"engine.py": {"sys", "pathlib"}}
+    PER_FILE_IMPORTS = {"engine.py": {"sys", "pathlib"}, "runstore.py": {"os", "errno", "stat"}}
     PER_FILE_ATTRIBUTES = {"engine.py": {"read_bytes"}}
     SYS_ATTRIBUTES = {"version", "implementation"}
     PER_FILE_FORBIDDEN_ATTRIBUTES = {"engine.py": {
@@ -482,19 +482,48 @@ class StaticImportChecks(unittest.TestCase):
     # The exception belongs to exactly this canonical file, not to any file named engine.py.
     ENGINE_PATH = os.path.realpath(os.path.join(HERE, "backtest", "engine.py"))
 
+    # The second narrow exception (docs/STAGE1_DECISIONS.md 11.10, G-7): durable run storage needs file
+    # creation, fsync, link (the no-overwrite publication primitive) and unlink of its own temporary name.
+    # It is keyed to the canonical path scripts/backtest/runstore.py only and enforced by `check_source`:
+    #   - `os`, `errno` and `stat` may only be imported as plain `import os` (no alias, no from-import);
+    #   - `os` may only be used as `os.<name>` with <name> in RUNSTORE_OS_ATTRIBUTES (no environ, system, popen,
+    #     listdir, scandir, remove, rename, replace, mkdir, rmdir, chmod, walk, symlink, exec*, spawn*, fork, ...);
+    #   - every os.link / os.unlink call must be relative to a directory descriptor (dir_fd keywords), and at
+    #     most one os.open call may lack dir_fd (opening the caller's root with O_NOFOLLOW);
+    #   - `.open` / `.write_*` / `.read_*` / other path-writing attributes on any non-`os` object are rejected;
+    #   - `os`, `errno` and `stat` may not be rebound, aliased or passed around.
+    RUNSTORE_PATH = os.path.realpath(os.path.join(HERE, "backtest", "runstore.py"))
+    RUNSTORE_OS_ATTRIBUTES = {
+        "open", "close", "read", "write", "fsync", "fstat", "link", "unlink", "urandom", "fspath", "supports_dir_fd",
+        "supports_follow_symlinks", "O_RDONLY", "O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK",
+    }
+    RUNSTORE_FORBIDDEN_ATTRIBUTES = {
+        "touch", "unlink", "link", "mkdir", "rmdir", "rename", "replace", "remove", "chmod", "lchmod", "symlink", "symlink_to",
+        "hardlink_to", "link_to", "iterdir", "glob", "rglob", "scandir", "listdir", "walk", "open", "readlink", "expanduser",
+        "home", "cwd", "joinpath", "modules", "__dict__", "__builtins__", "__class__", "__subclasses__", "__globals__",
+        "__loader__", "__import__", "execv", "execve", "spawnv", "fork", "kill", "putenv", "unsetenv", "chdir", "chroot",
+        "truncate", "ftruncate", "mkfifo", "mknod", "utime", "chown", "dup", "dup2", "sendfile", "copy_file_range",
+    }
+
     def exception_key(self, filename):
-        """'engine.py' only for the canonical package-root engine file, else '' (no exception)."""
-        return "engine.py" if os.path.realpath(filename) == self.ENGINE_PATH else ""
+        """'engine.py' / 'runstore.py' only for the canonical package-root file, else '' (no exception)."""
+        real = os.path.realpath(filename)
+        if real == self.ENGINE_PATH:
+            return "engine.py"
+        return "runstore.py" if real == self.RUNSTORE_PATH else ""
 
     def check_source(self, source, filename):
         """Return a list of guard violations for one module's source text."""
         base = self.exception_key(filename)
         tree = ast.parse(source, filename=filename)
-        exempt = base in self.PER_FILE_IMPORTS
+        exempt = base == "engine.py"  # the engine-only sys/pathlib rules below
+        store = base == "runstore.py"
         allowed = self.ALLOWED_IMPORTS | self.PER_FILE_IMPORTS.get(base, set())
         attributes = (self.FORBIDDEN_ATTRIBUTES - self.PER_FILE_ATTRIBUTES.get(base, set())) | self.PER_FILE_FORBIDDEN_ATTRIBUTES.get(base, set())
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         problems = []
+        if store:
+            problems += self.check_runstore(tree, parents)
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 if isinstance(node, ast.ImportFrom):
@@ -540,6 +569,45 @@ class StaticImportChecks(unittest.TestCase):
                 problems.append("calls .open(...)")
             if exempt and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and not isinstance(node.right, ast.Name):
                 problems.append("the / path operator may only join a name")
+        return problems
+
+    def check_runstore(self, tree, parents):
+        problems = []
+        guarded = {"os", "errno", "stat"}
+        root_opens = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in guarded and alias.asname:
+                        problems.append(f"{alias.name} may not be aliased")
+                    if alias.name.split(".")[0] in guarded and alias.name not in guarded:
+                        problems.append(f"submodule import {alias.name}")
+            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in guarded:
+                problems.append(f"nothing may be imported from {node.module}")
+            if isinstance(node, ast.Name) and node.id in guarded:
+                parent = parents.get(node)
+                if isinstance(node.ctx, (ast.Store, ast.Del)):
+                    problems.append(f"{node.id} may not be rebound")
+                elif not (isinstance(parent, ast.Attribute) and parent.value is node):
+                    problems.append(f"{node.id} may only be used as {node.id}.<name>")
+            if isinstance(node, ast.arg) and node.arg in guarded:
+                problems.append(f"{node.arg} may not be a parameter name")
+            if isinstance(node, ast.Attribute):
+                on_os = isinstance(node.value, ast.Name) and node.value.id == "os"
+                if on_os and node.attr not in self.RUNSTORE_OS_ATTRIBUTES:
+                    problems.append(f"uses os.{node.attr}")
+                if not on_os and node.attr in self.RUNSTORE_FORBIDDEN_ATTRIBUTES:
+                    problems.append(f"uses .{node.attr}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+                names = {kw.arg for kw in node.keywords}
+                if node.func.attr == "link" and not {"src_dir_fd", "dst_dir_fd"} <= names:
+                    problems.append("os.link must be relative to directory descriptors")
+                if node.func.attr == "unlink" and "dir_fd" not in names:
+                    problems.append("os.unlink must be relative to a directory descriptor")
+                if node.func.attr == "open" and "dir_fd" not in names:
+                    root_opens += 1
+        if root_opens > 1:
+            problems.append("at most one os.open may lack dir_fd")
         return problems
 
     def package_files(self):
@@ -608,6 +676,55 @@ class StaticImportChecks(unittest.TestCase):
         self.assertTrue(self.engine_problems("", "from pathlib import Path, PurePath\n"))
         self.assertTrue(self.engine_problems("", "from pathlib import Path as P\n"))
         self.assertTrue(self.engine_problems("x = open('f')\n"))
+
+    STORE_PRELUDE = "import os\nimport errno\nimport stat\n"
+    STORE_BASELINE = (STORE_PRELUDE + "def f(d, n, t):\n    fd = os.open(n, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d)\n"
+                      "    os.link(t, n, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)\n    os.unlink(t, dir_fd=d)\n"
+                      "    os.fsync(fd)\n    return errno.EEXIST, stat.S_ISREG(os.fstat(fd).st_mode), os.urandom(8)\n")
+
+    def store_problems(self, body, prelude=None):
+        return self.check_source((self.STORE_PRELUDE if prelude is None else prelude) + body, self.RUNSTORE_PATH)
+
+    def test_runstore_exception_accepts_only_the_dir_fd_relative_protocol(self):
+        self.assertEqual(self.check_source(self.STORE_BASELINE, self.RUNSTORE_PATH), [])
+        with open(self.RUNSTORE_PATH, encoding="utf-8") as handle:
+            self.assertEqual(self.check_source(handle.read(), self.RUNSTORE_PATH), [])
+
+    def test_runstore_exception_is_keyed_to_the_canonical_path_not_the_basename(self):
+        for other in (os.path.join(HERE, "backtest", "sub", "runstore.py"), os.path.join(HERE, "runstore.py"),
+                      os.path.join(HERE, "backtest", "engine.py"), os.path.join(HERE, "backtest", "evaluator.py"),
+                      os.path.join(HERE, "vendor", "backtest", "runstore.py"), "runstore.py", "/tmp/runstore.py"):
+            self.assertTrue(self.check_source(self.STORE_BASELINE, other), other)
+            self.assertTrue(self.check_source("import os\n", other), other)
+        # and the engine exception is not available to the store, nor the store's to the engine
+        self.assertTrue(self.check_source(self.ENGINE_BASELINE, self.RUNSTORE_PATH))
+        self.assertTrue(self.check_source(self.STORE_BASELINE, self.ENGINE_PATH))
+
+    def test_runstore_exception_still_blocks_environment_network_process_and_dynamic_code(self):
+        for body in ("x = os.environ\n", "x = os.getenv('A')\n", "x = os.putenv\n", "os.system('x')\n", "os.popen('x')\n", "os.execv('a', [])\n",
+                     "os.fork()\n", "os.spawnv(0, 'a', [])\n", "os.kill(1, 9)\n", "x = os.environb\n", "x = os.path\n", "x = os.getcwd()\n",
+                     "eval('1')\n", "exec('1')\n", "x = __import__('os')\n", "compile('1', 'f', 'exec')\n", "x = getattr(os, 'system')\n", "x = open('f')\n",
+                     "x = globals()\n", "x = vars()\n", "x = sys.modules\n"):
+            self.assertTrue(self.store_problems(body), body)
+        for prelude in ("import socket\n", "import subprocess\n", "import pickle\n", "import marshal\n", "import shelve\n", "import importlib\n",
+                        "import sys\n", "import ctypes\n", "import urllib.request\n", "import http.client\n", "import tempfile\n", "import shutil\n",
+                        "import pathlib\n", "from pathlib import Path\n", "import glob\n", "import io\n_ = 1\nfrom os import environ\n"):
+            self.assertTrue(self.store_problems("", prelude), prelude)
+
+    def test_runstore_exception_blocks_unrelated_filesystem_access(self):
+        for body in ("os.listdir('.')\n", "os.scandir('.')\n", "os.walk('.')\n", "os.remove('f')\n", "os.rename('a', 'b')\n", "os.replace('a', 'b')\n",
+                     "os.mkdir('d')\n", "os.makedirs('d')\n", "os.rmdir('d')\n", "os.chmod('f', 0)\n", "os.symlink('a', 'b')\n", "os.truncate('f', 0)\n",
+                     "os.chdir('/')\n", "os.mkfifo('f')\n", "os.utime('f')\n", "os.stat('f')\n", "os.lstat('f')\n", "os.dup(1)\n", "os.sendfile(1, 2, 0, 1)\n",
+                     "x = os.O_TRUNC\n", "os.link('a', 'b')\n", "os.link('a', 'b', src_dir_fd=1)\n", "os.unlink('f')\n", "os.open('f', 0)\nos.open('g', 0)\n",
+                     "p.open('f')\n", "p.write_text('x')\n", "p.write_bytes(b'x')\n", "p.unlink()\n", "p.rename('x')\n", "p.mkdir()\n", "p.touch()\n",
+                     "p.symlink_to('x')\n", "p.iterdir()\n", "p.read_bytes()\n", "p.read_text()\n"):
+            self.assertTrue(self.store_problems(body), body)
+
+    def test_runstore_exception_blocks_aliasing_rebinding_and_passing_os_around(self):
+        for prelude in ("import os as o\n", "import os.path\n", "from os import open\n", "from os import *\n", "from errno import EEXIST\n", "from stat import S_ISREG\n"):
+            self.assertTrue(self.store_problems("", prelude), prelude)
+        for body in ("m = os\n", "os = 1\n", "f(os)\n", "def g(os):\n    pass\n", "x = [os]\n", "del os\n", "m = stat\n", "g = lambda stat: stat\n", "e = errno\n"):
+            self.assertTrue(self.store_problems(body), body)
 
     def test_engine_exception_does_not_flag_plain_open_price_fields(self):
         self.assertEqual(self.engine_problems("def f(bar):\n    return bar.open\n"), [])

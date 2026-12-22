@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Offline adversarial tests for durable backtest run storage (backtest.runstore). Synthetic fixtures only.
+
+Nothing here touches the network or an exchange. Temporary directories only. The strategies are
+test fixtures that exercise storage, not trading signals.
+"""
+import copy
+import dataclasses
+import errno
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from decimal import Decimal as D
+from unittest.mock import patch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from backtest import runstore  # noqa: E402
+from backtest.engine import RunConfig, run_backtest  # noqa: E402
+from backtest.runstore import (  # noqa: E402
+    RunExistsError, RunIntegrityError, RunNotFoundError, RunStoreError, RunUnsupportedError, load_run, save_run)
+from test_backtest_engine import FLAT, TradeMechanicsTest, cfg, close_is, doc, load  # noqa: E402
+
+
+def trade_result():
+    return TradeMechanicsTest().run_long((111, 125, 110, 120))
+
+
+def open_result():
+    rows = TradeMechanicsTest().long_rows((111, 112, 109, 111))
+    return run_backtest(doc(entry_long=close_is(110), stop={"percent": "50"}), load(rows), cfg(len(rows)))
+
+
+def no_result():
+    return run_backtest(doc(entry_long=close_is(110)), load([FLAT] * 4), RunConfig(D(1), D(0), D(0), 0, 0))
+
+
+def tamper(result, **changes):
+    return dataclasses.replace(result, **changes)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.result = trade_result()
+
+    def path(self, name):
+        return os.path.join(self.root, name)
+
+    def save(self, result=None):
+        return save_run(self.root, result or self.result)
+
+    def raw(self, run_id):
+        with open(self.path(run_id + ".json"), "rb") as handle:
+            return handle.read()
+
+    def write_raw(self, run_id, data):
+        with open(self.path(run_id + ".json"), "wb") as handle:
+            handle.write(data)
+
+    def listing(self):
+        return sorted(os.listdir(self.root))
+
+
+class RoundTripTest(Base):
+    def test_round_trip_is_exact_including_decimal_text_and_integers(self):
+        for result in (trade_result(), open_result(), no_result()):
+            root = tempfile.mkdtemp()
+            run_id = save_run(root, result)
+            stored = load_run(root, run_id)
+            self.assertEqual(stored.result, result)
+            self.assertEqual(stored.run_id, run_id)
+            self.assertEqual([str(t.net_pnl) for t in stored.result.trades], [str(t.net_pnl) for t in result.trades])
+            self.assertEqual([(a, str(b)) for a, b in stored.result.equity_curve], [(a, str(b)) for a, b in result.equity_curve])
+            self.assertEqual([str(v) for _, v in stored.result.metrics], [str(v) for _, v in result.metrics])
+            self.assertEqual(stored.result.config, result.config)
+
+    def test_decimal_precision_exponent_sign_and_large_timestamps_survive(self):
+        result = trade_result()
+        odd = [D("1E+2"), D("0.10"), D("-0"), D("123456789012345678901234567890.123456789012345678901234567890"), D("1E-28")]
+        trade = dataclasses.replace(result.trades[0], quantity=odd[0], notional=odd[1], gross_pnl=odd[2], net_pnl=odd[3],
+                                    exit_fee=odd[4], entry_open_time_ms=253402300799999, exit_bar_close_time_ms=2 ** 62)
+        stored = load_run(self.root, self.save(tamper(result, trades=(trade,))))
+        got = stored.result.trades[0]
+        self.assertEqual([str(v) for v in (got.quantity, got.notional, got.gross_pnl, got.net_pnl, got.exit_fee)], [str(v) for v in odd])
+        self.assertEqual((got.entry_open_time_ms, got.exit_bar_close_time_ms), (253402300799999, 2 ** 62))
+
+    def test_full_strategy_config_and_provenance_are_persisted_not_truncated(self):
+        r = self.result
+        body = json.loads(self.raw(self.save()))["body"]["result"]
+        self.assertEqual(body["strategy_content"], r.strategy_content)
+        self.assertEqual(body["config"], [list(p) for p in r.config])
+        self.assertEqual(body["dataset_files"], [list(p) for p in r.dataset_files])
+        self.assertEqual(body["engine_source_files"], [list(p) for p in r.engine_source_files])
+        for name in ("config_sha256", "strategy_sha256", "manifest_sha256", "engine_source_sha256"):
+            self.assertEqual(body[name], getattr(r, name))
+        self.assertEqual(body["runtime"], [list(p) for p in r.runtime])
+        self.assertEqual(body["limitations"], list(r.limitations))
+        self.assertTrue(r.dataset_files and r.engine_source_files and r.strategy_content)
+
+    def test_git_commit_is_unavailable_and_nothing_claims_replay_or_approval(self):
+        stored = load_run(self.root, self.save())
+        self.assertEqual(stored.git_commit_status, "unavailable")
+        self.assertIn("child processes are prohibited", stored.git_commit_reason)
+        body = json.loads(self.raw(stored.run_id))["body"]
+        self.assertEqual(body["git_commit"]["status"], "unavailable")
+        self.assertEqual(set(body["git_commit"]), {"status", "reason"})  # no commit id is ever recorded
+        evidence = body["source_evidence"]
+        self.assertEqual((evidence["kind"], evidence["complete_source_snapshot"], evidence["replayable_from_record_alone"]),
+                         ("source_hashes_only", False, False))
+        text = " ".join(stored.storage_limitations).lower()
+        for needle in ("not tamper-proof", "first-read", "not a risk pass", "not a complete source snapshot", "append-only"):
+            self.assertIn(needle, text)
+
+    def test_serialization_and_run_id_are_deterministic(self):
+        other = tempfile.mkdtemp()
+        a, b = self.save(), save_run(other, self.result)
+        self.assertEqual(a, b)
+        with open(os.path.join(other, b + ".json"), "rb") as handle:
+            self.assertEqual(handle.read(), self.raw(a))
+        data = self.raw(a)
+        self.assertEqual(data, json.dumps(json.loads(data), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+        self.assertNotIn(b"\n", data)
+        self.assertRegex(a, r"^run-[0-9a-f]{32}$")
+        self.assertNotEqual(a, save_run(other, open_result()))  # a different run has a different identity
+        self.assertEqual(a, "run-" + json.loads(data)["body_sha256"][:32])
+
+    def test_no_float_appears_in_the_record(self):
+        def walk(node):
+            self.assertNotIsInstance(node, float)
+            for child in (node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()):
+                walk(child)
+        walk(json.loads(self.raw(self.save())))
+
+    def test_save_rejects_values_it_cannot_store_exactly_and_internally_inconsistent_hashes(self):
+        r = self.result
+        for bad in (tamper(r, equity_curve=((1, D("NaN")),)), tamper(r, equity_curve=((1, 1.5),)), tamper(r, decisions=True),
+                    tamper(r, strategy_sha256="0" * 64), tamper(r, config_sha256="0" * 64), tamper(r, engine_source_sha256="0" * 64),
+                    tamper(r, engine_source_sha256=None), tamper(r, manifest_sha256="ABC"), tamper(r, verdict=3), "not a result", None):
+            with self.assertRaises(RunIntegrityError, msg=repr(bad)[:60]):
+                save_run(self.root, bad)
+        self.assertEqual(self.listing(), [])
+
+
+class PublicationTest(Base):
+    def test_second_save_of_the_same_run_is_a_collision_not_an_overwrite(self):
+        run_id = self.save()
+        before = self.raw(run_id)
+        before_stat = os.stat(self.path(run_id + ".json"))
+        with self.assertRaises(RunExistsError):
+            self.save()
+        self.assertEqual(self.raw(run_id), before)
+        self.assertEqual(os.stat(self.path(run_id + ".json")).st_ino, before_stat.st_ino)
+        self.assertEqual(self.listing(), [run_id + ".json"])  # no temp name left behind
+
+    def final_name(self):
+        return runstore._encode_record(self.result)[0] + ".json"
+
+    def test_preexisting_empty_directory_is_not_replaced(self):
+        os.mkdir(self.path(self.final_name()))
+        with self.assertRaises(RunExistsError):
+            self.save()
+        self.assertTrue(os.path.isdir(self.path(self.final_name())))
+        self.assertEqual(os.listdir(self.path(self.final_name())), [])
+        self.assertEqual(self.listing(), [self.final_name()])
+
+    def test_preexisting_non_empty_directory_is_not_replaced(self):
+        os.mkdir(self.path(self.final_name()))
+        with open(os.path.join(self.path(self.final_name()), "keep"), "w") as handle:
+            handle.write("evidence")
+        with self.assertRaises(RunExistsError):
+            self.save()
+        with open(os.path.join(self.path(self.final_name()), "keep")) as handle:
+            self.assertEqual(handle.read(), "evidence")
+
+    def test_preexisting_file_of_any_content_is_not_replaced(self):
+        for content in (b"", b"garbage", b"{}"):
+            root = tempfile.mkdtemp()
+            with open(os.path.join(root, self.final_name()), "wb") as handle:
+                handle.write(content)
+            with self.assertRaises(RunExistsError):
+                save_run(root, self.result)
+            with open(os.path.join(root, self.final_name()), "rb") as handle:
+                self.assertEqual(handle.read(), content)
+
+    def test_symlink_collisions_are_refused_and_never_followed(self):
+        final = self.final_name()
+        other = self.path("target.txt")
+        with open(other, "w") as handle:
+            handle.write("untouched")
+        victim_dir = self.path("victim")
+        os.mkdir(victim_dir)
+        for target in (other, self.path("does-not-exist"), victim_dir, self.root):
+            if os.path.lexists(self.path(final)):
+                os.unlink(self.path(final))
+            os.symlink(target, self.path(final))
+            with self.assertRaises(RunExistsError, msg=target):
+                self.save()
+            self.assertTrue(os.path.islink(self.path(final)))
+        with open(other) as handle:
+            self.assertEqual(handle.read(), "untouched")
+        self.assertEqual(os.listdir(victim_dir), [])
+        self.assertFalse([n for n in self.listing() if n.startswith(".tmp-")])
+
+    def test_root_must_be_an_existing_directory_and_is_never_created_or_followed(self):
+        missing = self.path("missing")
+        with self.assertRaises(RunStoreError):
+            save_run(missing, self.result)
+        self.assertFalse(os.path.exists(missing))
+        link = self.path("link")
+        os.mkdir(self.path("real"))
+        os.symlink(self.path("real"), link)
+        with self.assertRaises(RunStoreError):
+            save_run(link, self.result)
+        self.assertEqual(os.listdir(self.path("real")), [])
+        with open(self.path("file"), "w"):
+            pass
+        for bad in (self.path("file"), "", 5, None, "a\0b"):
+            with self.assertRaises(RunStoreError):
+                save_run(bad, self.result)
+            with self.assertRaises(RunStoreError):
+                load_run(bad, "run-" + "0" * 32)
+
+    def test_concurrent_writers_of_one_run_have_exactly_one_winner(self):
+        for _ in range(5):
+            root = tempfile.mkdtemp()
+            count = 12
+            barrier = threading.Barrier(count)
+            outcomes = []
+
+            def worker():
+                barrier.wait()
+                try:
+                    outcomes.append(("ok", save_run(root, self.result)))
+                except RunExistsError:
+                    outcomes.append(("exists", None))
+                except BaseException as exc:  # noqa: BLE001 - recorded so the assertion shows it
+                    outcomes.append(("error", repr(exc)))
+
+            threads = [threading.Thread(target=worker) for _ in range(count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(sorted(k for k, _ in outcomes), ["exists"] * (count - 1) + ["ok"], outcomes)
+            (run_id,) = [v for k, v in outcomes if k == "ok"]
+            self.assertEqual(os.listdir(root), [run_id + ".json"])
+            self.assertEqual(load_run(root, run_id).result, self.result)
+
+    def test_concurrent_writers_of_different_runs_do_not_collide(self):
+        results = [trade_result(), open_result(), no_result()]
+        barrier = threading.Barrier(len(results))
+        ids = []
+
+        def worker(result):
+            barrier.wait()
+            ids.append(save_run(self.root, result))
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in results]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(os.listdir(self.root)), sorted(i + ".json" for i in ids))
+        self.assertEqual(len(set(ids)), 3)
+
+    def test_platform_evidence_rename_replaces_an_empty_directory_but_link_does_not(self):
+        """Why rename is not the publication primitive: on this platform it replaces an empty destination directory."""
+        os.mkdir(self.path("src"))
+        os.mkdir(self.path("dst"))
+        os.rename(self.path("src"), self.path("dst"))  # succeeds: the destination was replaced
+        self.assertFalse(os.path.exists(self.path("src")))
+        with open(self.path("f"), "w"):
+            pass
+        os.mkdir(self.path("empty"))
+        with self.assertRaises(FileExistsError):
+            os.link(self.path("f"), self.path("empty"))
+        with open(self.path("g"), "w"):
+            pass
+        with self.assertRaises(FileExistsError):
+            os.link(self.path("f"), self.path("g"))
+
+
+class Crash(BaseException):
+    """Simulates the process being killed: not an Exception, so no cleanup handler may swallow it."""
+
+
+class InterruptionTest(Base):
+    def final_id(self):
+        return runstore._encode_record(self.result)[0]
+
+    def test_crash_while_writing_the_temp_file_leaves_no_loadable_run(self):
+        real_write = os.write
+        calls = []
+
+        def partial(fd, data):
+            calls.append(1)
+            real_write(fd, bytes(data)[: len(data) // 2])
+            raise Crash()
+
+        with patch.object(os, "unlink", lambda *a, **k: None), patch.object(os, "write", partial):  # a kill runs no cleanup
+            with self.assertRaises(Crash):
+                self.save()
+        self.assertTrue(calls)
+        names = self.listing()
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith(".tmp-"))
+        with self.assertRaises(RunNotFoundError):
+            load_run(self.root, self.final_id())
+        run_id = self.save()  # the orphan neither blocks nor is touched by a later save
+        self.assertEqual(run_id, self.final_id())
+        self.assertIn(names[0], self.listing())
+        self.assertEqual(load_run(self.root, run_id).result, self.result)
+
+    def test_failure_before_publication_cleans_up_and_publishes_nothing(self):
+        for target in ("fsync", "link"):
+            root = tempfile.mkdtemp()
+            with patch.object(os, target, side_effect=OSError(errno.EIO, "boom")):
+                with self.assertRaises(RunStoreError):
+                    save_run(root, self.result)
+            self.assertEqual(os.listdir(root), [], target)
+
+    def test_crash_after_publication_before_cleanup_leaves_a_complete_valid_run(self):
+        with patch.object(os, "unlink", side_effect=Crash()):
+            with self.assertRaises(Crash):
+                self.save()
+        names = self.listing()
+        self.assertEqual(len(names), 2)  # the published name and an orphan temp name
+        self.assertEqual(load_run(self.root, self.final_id()).result, self.result)
+        with self.assertRaises(RunExistsError):
+            self.save()
+
+    def test_directory_fsync_failure_is_reported_but_the_run_is_complete(self):
+        real_fsync = os.fsync
+        state = {"n": 0}
+
+        def flaky(fd):
+            state["n"] += 1
+            if state["n"] == 2:  # the second fsync is the directory
+                raise OSError(errno.EIO, "boom")
+            return real_fsync(fd)
+
+        with patch.object(os, "fsync", flaky):
+            with self.assertRaises(RunStoreError) as ctx:
+                self.save()
+        self.assertIn("durability is unconfirmed", str(ctx.exception))
+        self.assertEqual(load_run(self.root, self.final_id()).result, self.result)
+
+    def test_temp_and_partial_names_are_never_loadable(self):
+        run_id = self.save()
+        data = self.raw(run_id)
+        os.rename(self.path(run_id + ".json"), self.path(".tmp-" + "ab" * 8))
+        with self.assertRaises(RunNotFoundError):
+            load_run(self.root, run_id)
+        for bad in (".tmp-abcdabcdabcdabcd", "../x", "run-", run_id + ".json", run_id.upper(), "run-" + "0" * 31, "run-" + "g" * 32, run_id + "\n", 7, None):
+            with self.assertRaises(RunStoreError):
+                load_run(self.root, bad)
+        self.assertEqual(self.raw_tmp(), data)
+
+    def raw_tmp(self):
+        with open(self.path(".tmp-" + "ab" * 8), "rb") as handle:
+            return handle.read()
+
+    def test_truncated_final_file_is_rejected_at_every_cut_point(self):
+        run_id = self.save()
+        data = self.raw(run_id)
+        cuts = sorted(set(list(range(0, 80)) + [len(data) // 3, len(data) // 2, len(data) - 2, len(data) - 1]))
+        for cut in cuts:
+            self.write_raw(run_id, data[:cut])
+            with self.assertRaises(RunIntegrityError, msg=str(cut)):
+                load_run(self.root, run_id)
+
+
+class IntegrityTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_id = self.save()
+        self.tree = json.loads(self.raw(self.run_id))
+
+    def put(self, tree):
+        self.write_raw(self.run_id, json.dumps(tree, sort_keys=True, separators=(",", ":")).encode())
+
+    def expect(self, tree=None, error=RunIntegrityError, data=None):
+        if data is not None:
+            self.write_raw(self.run_id, data)
+        else:
+            self.put(tree)
+        with self.assertRaises(error) as ctx:
+            load_run(self.root, self.run_id)
+        text = str(ctx.exception)
+        self.assertNotIn(self.root, text)
+        self.assertNotIn("Traceback", text)
+        return text
+
+    def leaves(self, node, path=()):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from self.leaves(v, path + (k,))
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                yield from self.leaves(v, path + (i,))
+        else:
+            yield path, node
+
+    def at(self, tree, path):
+        for step in path[:-1]:
+            tree = tree[step]
+        return tree
+
+    def test_unmodified_record_verifies(self):
+        self.assertEqual(load_run(self.root, self.run_id).result, self.result)
+
+    def test_every_persisted_leaf_is_covered_by_the_hash(self):
+        count = 0
+        for path, value in self.leaves(self.tree):
+            tree = copy.deepcopy(self.tree)
+            holder, key = self.at(tree, path), path[-1]
+            if isinstance(value, bool):
+                holder[key] = not value
+            elif isinstance(value, int):
+                holder[key] = value + 1
+            elif value is None:
+                holder[key] = "x"
+            else:
+                holder[key] = value + "0"
+            self.expect(tree, RunStoreError)  # a changed format_version is reported as unsupported, the rest as corrupt
+            count += 1
+        self.assertGreater(count, 150)  # trades, equity curve, metrics, provenance and limitations are all leaves
+
+    def test_every_object_rejects_a_missing_extra_or_unknown_field(self):
+        def objects(node, path=()):
+            if isinstance(node, dict):
+                yield path
+                for k, v in node.items():
+                    yield from objects(v, path + (k,))
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    yield from objects(v, path + (i,))
+
+        seen = 0
+        for path in objects(self.tree):
+            node_keys = list((self.at(self.tree, path + ("_",)) if path else self.tree).keys())
+            for key in node_keys:
+                tree = copy.deepcopy(self.tree)
+                del (self.at(tree, path + ("_",)) if path else tree)[key]
+                self.expect(tree)
+            tree = copy.deepcopy(self.tree)
+            (self.at(tree, path + ("_",)) if path else tree)["unknown_extra"] = 1
+            self.expect(tree)
+            seen += 1
+        self.assertGreater(seen, 5)
+
+    def test_extra_and_missing_fields_are_reported_even_with_a_consistent_hash(self):
+        def rehash(tree):
+            tree["body_sha256"] = runstore._sha256_bytes(runstore._canonical_bytes(tree["body"]))
+            tree["run_id"] = "run-" + tree["body_sha256"][:32]
+            return tree
+
+        extra = rehash(copy.deepcopy(self.tree))
+        extra["body"]["result"]["trades"][0]["surprise"] = 1
+        extra = rehash(extra)
+        self.assertIn("unknown field 'surprise'", self.expect_at(extra))
+        missing = copy.deepcopy(self.tree)
+        del missing["body"]["result"]["limitations"]
+        self.assertIn("missing field 'limitations'", self.expect_at(rehash(missing)))
+        wrong = copy.deepcopy(self.tree)
+        wrong["body"]["result"]["decisions"] = "3"
+        self.assertIn("body.result.decisions: must be an integer", self.expect_at(rehash(wrong)))
+        bad_decimal = copy.deepcopy(self.tree)
+        bad_decimal["body"]["result"]["trades"][0]["net_pnl"] = {"decimal": "1.50e0"}
+        self.assertIn("body.result.trades[0].net_pnl", self.expect_at(rehash(bad_decimal)))
+        git = copy.deepcopy(self.tree)
+        git["body"]["git_commit"] = {"status": "asserted", "reason": "x", "commit": "a" * 40}
+        self.assertIn("body.git_commit", self.expect_at(rehash(git)))
+
+    def expect_at(self, tree):
+        """The (rehashed) tree is stored under the file name of its own id so only the validator can reject it."""
+        run_id = tree["run_id"]
+        self.write_raw(run_id, json.dumps(tree, sort_keys=True, separators=(",", ":")).encode())
+        with self.assertRaises(RunIntegrityError) as ctx:
+            load_run(self.root, run_id)
+        return str(ctx.exception)
+
+    def test_consistent_rewrite_is_not_detected_documented_limit(self):
+        """Hash chains and local files are not tamper-proof: a rewrite with recomputed hashes verifies."""
+        tree = copy.deepcopy(self.tree)
+        tree["body"]["result"]["verdict"] = "EXPLORATORY"
+        tree["body"]["result"]["metrics"][4][1] = {"decimal": "999999"}
+        tree["body_sha256"] = runstore._sha256_bytes(runstore._canonical_bytes(tree["body"]))
+        tree["run_id"] = "run-" + tree["body_sha256"][:32]
+        self.write_raw(tree["run_id"], runstore._canonical_bytes(tree))
+        forged = load_run(self.root, tree["run_id"])  # accepted: this module cannot tell
+        self.assertEqual(forged.result.verdict, "EXPLORATORY")
+        self.assertNotEqual(forged.run_id, self.run_id)
+
+    def test_file_name_and_run_id_must_agree(self):
+        other = "run-" + "1" * 32
+        self.write_raw(other, self.raw(self.run_id))
+        self.assertIn("record.run_id", self.expect_named(other))
+
+    def expect_named(self, run_id):
+        with self.assertRaises(RunIntegrityError) as ctx:
+            load_run(self.root, run_id)
+        return str(ctx.exception)
+
+    def test_unknown_or_malformed_versions_are_unsupported(self):
+        for version in (0, 2, 99, -1, "1", 1.0, True, None, [1]):
+            tree = copy.deepcopy(self.tree)
+            tree["format_version"] = version
+            self.expect(tree, RunIntegrityError if isinstance(version, float) else RunUnsupportedError)  # a float never parses
+        tree = copy.deepcopy(self.tree)
+        del tree["format_version"]
+        self.assertIn("format_version", self.expect(tree))
+        tree = copy.deepcopy(self.tree)
+        tree["format_version"] = 2
+        tree["something"] = "from the future"
+        self.expect(tree, RunUnsupportedError)  # a future shape is reported as unsupported, not as a corrupt v1 record
+
+    def test_envelope_fields_are_checked(self):
+        for key, value in (("run_id", "run-" + "2" * 32), ("run_id", 5), ("body_sha256", "0" * 64), ("body_sha256", "xyz"), ("body_sha256", None)):
+            tree = copy.deepcopy(self.tree)
+            tree[key] = value
+            self.expect(tree)
+
+    def test_non_canonical_encodings_are_rejected(self):
+        canonical = self.raw(self.run_id)
+        variants = [canonical + b"\n", canonical + b" ", b" " + canonical, canonical.replace(b",", b", ", 1), b"\xef\xbb\xbf" + canonical,
+                    json.dumps(self.tree, indent=2, sort_keys=True).encode(), json.dumps(self.tree, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-16"),
+                    canonical.replace(b'"run_id"', b'"run\\u005fid"', 1)]
+        for variant in variants:
+            self.expect(data=variant)
+
+    def test_malformed_json_duplicate_keys_nan_floats_and_deep_nesting(self):
+        canonical = self.raw(self.run_id)
+        cases = {
+            b"": "record", b"null": "must be a JSON object", b"[]": "must be a JSON object", b"{": "not valid JSON", b"\xff\xfe": "UTF-8",
+            canonical[:-1] + b',"run_id":"run-' + b"0" * 32 + b'"}': "duplicate key",
+            canonical.replace(b'"decisions":', b'"decisions":NaN,"x":', 1): "non-finite",
+            canonical.replace(b'"format_version":1', b'"format_version":1.0'): "floating-point",
+            b"[" * 100000 + b"]" * 100000: "must be a JSON object",
+            b'{"format_version":1,"run_id":"run-' + b"0" * 32 + b'","body_sha256":"' + b"0" * 64 + b'","body":' + b"[" * 100000 + b"]" * 100000 + b"}": None,
+            b"{" * 100000: None,
+        }
+        for data, expected in cases.items():
+            text = self.expect(data=data)
+            if expected:
+                self.assertIn(expected, text)
+        huge = b'{"format_version":1,"x":' + b"9" * 20000 + b"}"
+        self.expect(data=huge)  # an over-long integer is rejected, not parsed unbounded
+
+    def test_size_limit_is_enforced_before_and_while_reading(self):
+        data = self.raw(self.run_id)
+        with patch.object(runstore, "MAX_RECORD_BYTES", len(data) - 1):
+            with self.assertRaises(RunIntegrityError) as ctx:
+                load_run(self.root, self.run_id)
+            self.assertIn("larger than", str(ctx.exception))
+            with self.assertRaises(RunIntegrityError):
+                runstore.decode_record(data)
+        with patch.object(runstore, "MAX_RECORD_BYTES", len(data)):
+            self.assertEqual(load_run(self.root, self.run_id).run_id, self.run_id)
+        with patch.object(runstore, "MAX_RECORD_BYTES", 10):
+            with patch.object(runstore, "_read_bounded", wraps=runstore._read_bounded) as spy:
+                with self.assertRaises(RunIntegrityError):
+                    load_run(self.root, self.run_id)
+                self.assertTrue(spy.called)
+            with self.assertRaises(RunIntegrityError):
+                runstore._read_bounded(os.open(self.path(self.run_id + ".json"), os.O_RDONLY), 0)
+
+    def test_save_refuses_a_record_over_the_size_limit_without_writing(self):
+        with patch.object(runstore, "MAX_RECORD_BYTES", 1000):
+            with self.assertRaises(RunIntegrityError):
+                save_run(self.root, open_result())
+        self.assertEqual(self.listing(), [self.run_id + ".json"])
+
+    def test_unsafe_filesystem_entries_are_rejected_on_load(self):
+        run_id = "run-" + "3" * 32
+        name = self.path(run_id + ".json")
+        os.symlink(self.path(self.run_id + ".json"), name)  # a symlink to a valid record is still refused
+        self.assertIn("symlink", self.expect_named(run_id))
+        os.unlink(name)
+        os.mkdir(name)
+        self.assertIn("not a regular file", self.expect_named(run_id))
+        os.rmdir(name)
+        os.mkfifo(name)  # must not block
+        self.assertIn("not a regular file", self.expect_named(run_id))
+        os.unlink(name)
+        with self.assertRaises(RunNotFoundError):
+            load_run(self.root, run_id)
+        os.symlink("nowhere", name)
+        self.assertIn("symlink", self.expect_named(run_id))
+
+    def test_errors_are_deterministic_and_bounded(self):
+        data = self.raw(self.run_id)
+        first = []
+        for _ in range(2):
+            texts = []
+            for cut in (5, 100, len(data) // 2):
+                self.write_raw(self.run_id, data[:cut])
+                with self.assertRaises(RunIntegrityError) as ctx:
+                    load_run(self.root, self.run_id)
+                texts.append(str(ctx.exception))
+            first.append(texts)
+        self.assertEqual(first[0], first[1])
+        for text in first[0]:
+            self.assertLess(len(text), 200)
+
+    def test_strings_with_control_and_non_ascii_characters_round_trip(self):
+        weird = tamper(self.result, reasons=("tab\t newline\n quote\" backslash\\ é 中 \U0001f600 \ud800",), strategy_name="é")
+        root = tempfile.mkdtemp()
+        run_id = save_run(root, weird)
+        self.assertEqual(load_run(root, run_id).result.reasons, weird.reasons)
+        with open(os.path.join(root, run_id + ".json"), "rb") as handle:
+            handle.read().decode("ascii")
+
+
+class HygieneTest(Base):
+    def test_storage_path_makes_no_network_process_or_environment_access(self):
+        def forbidden(*a, **k):
+            raise AssertionError("forbidden call")
+
+        with patch.object(socket, "socket", forbidden), patch.object(socket, "create_connection", forbidden), \
+                patch.object(socket, "getaddrinfo", forbidden), patch.object(os, "system", forbidden), \
+                patch.object(os, "popen", forbidden), patch.object(os, "putenv", forbidden), \
+                patch.object(os, "fork", forbidden), patch.object(os, "execv", forbidden), patch("os.getenv", forbidden):
+            import subprocess
+            with patch.object(subprocess, "Popen", forbidden), patch.object(type(os.environ), "get", forbidden):
+                run_id = self.save()
+                self.assertEqual(load_run(self.root, run_id).result, self.result)
+
+    def test_source_has_no_dynamic_import_pickle_or_cli(self):
+        with open(os.path.join(HERE, "backtest", "runstore.py"), encoding="utf-8") as handle:
+            text = handle.read()
+        for needle in ("pickle", "marshal", "importlib", "__import__", "eval(", "exec(", "subprocess", "socket", "environ", "getenv", "argparse", "__main__", "shelve", "ctypes"):
+            self.assertNotIn(needle, text, needle)
+
+    def test_files_are_created_private(self):
+        run_id = self.save()
+        mode = stat.S_IMODE(os.stat(self.path(run_id + ".json")).st_mode)
+        self.assertEqual(mode & 0o077, 0)
+
+    def test_unsupported_platform_fails_closed_with_no_fallback(self):
+        with patch.object(os, "supports_dir_fd", set()):
+            with self.assertRaises(RunUnsupportedError):
+                self.save()
+            with self.assertRaises(RunUnsupportedError):
+                load_run(self.root, "run-" + "0" * 32)
+        self.assertEqual(self.listing(), [])
+        with patch.object(os, "link", side_effect=OSError(errno.EPERM, "no hard links")):
+            with self.assertRaises(RunUnsupportedError):
+                self.save()
+        self.assertEqual(self.listing(), [])  # nothing stored, nothing left behind, no rename fallback
+
+    def test_trade_and_open_position_tables_match_the_engine_types(self):
+        from backtest.engine import OpenPosition, Trade
+        self.assertEqual(set(runstore._TRADE_KINDS), {f.name for f in dataclasses.fields(Trade)})
+        self.assertEqual(set(runstore._OPEN_KINDS), {f.name for f in dataclasses.fields(OpenPosition)})
+
+
+if __name__ == "__main__":
+    unittest.main()

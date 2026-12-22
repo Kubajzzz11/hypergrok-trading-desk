@@ -38,9 +38,9 @@ RESOURCES = (
     "hooks/exchange-write-gate.json", "hooks/exchange_write_gate.py",
 )
 SCRIPTS = (
-    "account_read.py", "backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py", "backtest/evaluator.py", "check.sh", "check_grok_template.py", "check_manifests.py",
+    "account_read.py", "backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py", "backtest/evaluator.py", "backtest/runstore.py", "check.sh", "check_grok_template.py", "check_manifests.py",
     "check_npm_package.py", "check_public_template.py", "cli_contract.py", "cli_journeys.py", "dataset_core.py", "desk_doctor.py",
-    "hg_math.py", "opening_bell.py", "release_bump.py", "research_dataset.py", "standing_mandate.py", "stop_cost.py", "test_account_read.py", "test_backtest_dataset.py", "test_backtest_dsl.py", "test_backtest_engine.py", "test_backtest_evaluator.py", "test_research_dataset.py", "test_check_grok_template.py", "test_check_manifests.py",
+    "hg_math.py", "opening_bell.py", "release_bump.py", "research_dataset.py", "standing_mandate.py", "stop_cost.py", "test_account_read.py", "test_backtest_dataset.py", "test_backtest_dsl.py", "test_backtest_engine.py", "test_backtest_evaluator.py", "test_backtest_runstore.py", "test_research_dataset.py", "test_check_grok_template.py", "test_check_manifests.py",
     "test_check_npm_package.py", "test_check_public_template.py",
     "test_desk_doctor.py", "test_exchange_write_gate.py", "test_hg_math.py", "test_opening_bell.py", "test_order_rounding.py",
     "test_release_bump.py", "test_standing_mandate.py",
