@@ -373,7 +373,7 @@ class FailClosedTest(unittest.TestCase):
             result = run_backtest(reads, self.tampered_funding(funding, expected), cfg(8, start=2))
             self.assertEqual(result.verdict, NO_RESULT, label)
             self.assertEqual((result.decisions, result.trades, result.simulated_bars), (0, (), 0), label)  # nothing was evaluated
-            self.assertEqual(result.counter("null_evaluations"), 0, label)
+            self.assertEqual((result.counters, result.equity_curve), ((), ()), label)  # the simulation never started
             self.assertIn("funding", result.reasons[0], label)
 
     def test_funding_completeness_is_only_demanded_when_funding_is_read(self):
