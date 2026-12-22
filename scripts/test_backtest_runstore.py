@@ -393,6 +393,54 @@ class InterruptionTest(Base):
         self.assertIn("durability is unconfirmed", str(ctx.exception))
         self.assertEqual(load_run(self.root, self.final_id()).result, self.result)
 
+    def test_root_directory_fsync_failure_after_publication_is_not_durable(self):
+        """Failure point B: the temp-file fsync succeeds, the link publishes, the root-dir fsync raises EIO."""
+        real_fsync = os.fsync
+        seen = []
+
+        def dir_fails(fd):
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            seen.append("dir" if is_dir else "file")
+            if is_dir:
+                raise OSError(errno.EIO, "boom")
+            return real_fsync(fd)
+
+        with patch.object(os, "fsync", dir_fails):
+            with self.assertRaises(RunStoreError) as ctx:
+                runstore.store_run(self.root, self.result)  # raises, so no StoredRun can be returned
+        self.assertEqual(seen, ["file", "dir"])  # the file fsync ran first and succeeded
+        self.assertNotIsInstance(ctx.exception, (RunExistsError, RunUnsupportedError, RunIntegrityError))
+        message = str(ctx.exception)
+        self.assertIn("published, but the directory fsync failed", message)
+        self.assertIn("EIO", message)
+        self.assertIn("durability is unconfirmed", message)
+        # The run may already be published: exactly the final file remains, and the temp name is cleaned up.
+        self.assertEqual(self.listing(), [self.final_id() + ".json"])
+        loaded = load_run(self.root, self.final_id())
+        self.assertEqual(loaded.result, self.result)
+        self.assertEqual(loaded.storage_status, "published")
+        self.assertNotEqual(loaded.storage_status, "durably_stored")
+        # A retry is a collision, never an overwrite, and never durably_stored.
+        with self.assertRaises(RunExistsError):
+            runstore.store_run(self.root, self.result)
+
+    def test_temp_file_fsync_failure_before_publication_publishes_nothing(self):
+        """Failure point A: the temp-file fsync itself raises EIO, so nothing is linked and nothing remains."""
+        seen = []
+
+        def file_fails(fd):
+            seen.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            raise OSError(errno.EIO, "boom")
+
+        with patch.object(os, "fsync", file_fails):
+            with self.assertRaises(RunStoreError) as ctx:
+                runstore.store_run(self.root, self.result)
+        self.assertEqual(seen, ["file"])  # the directory fsync is never reached
+        self.assertNotIn("published, but", str(ctx.exception))
+        self.assertEqual(os.listdir(self.root), [])
+        with self.assertRaises(RunNotFoundError):
+            load_run(self.root, self.final_id())
+
     def test_temp_and_partial_names_are_never_loadable(self):
         run_id = self.save()
         data = self.raw(run_id)
