@@ -289,8 +289,21 @@ def _dataset_problems(dataset) -> List[str]:
     # Funding present although provenance says it was not requested is contradictory. Funding requested
     # but empty is a missing observation, not an inconsistent object: it is NO RESULT when the strategy
     # reads funding_rate (funding_schedule_problem) and irrelevant when it does not.
-    if funding and not prov.funding_requested:
-        problems.append("dataset holds funding records although its provenance says funding was not requested")
+    # The funding metadata types must be the loader's own: a truthy string or int is not a bool, a bool
+    # is not a count (True == 1 in Python), and an absent series has None counts. Malformed metadata is
+    # an inconsistent dataset (REJECTED), whatever the strategy reads; wrong but well-typed counts stay
+    # NO RESULT in funding_schedule_problem.
+    requested, counts = prov.funding_requested, (prov.funding_expected, prov.funding_observed)
+    if type(requested) is not bool:
+        problems.append("provenance funding_requested must be a bool")
+    elif requested:
+        if not all(_is_int(c) and c >= 0 for c in counts):
+            problems.append("provenance funding_expected and funding_observed must be non-negative integers when funding was requested")
+    else:
+        if counts != (None, None):
+            problems.append("provenance funding_expected and funding_observed must be None when funding was not requested")
+        if funding:
+            problems.append("dataset holds funding records although its provenance says funding was not requested")
     problems += _timeline_problems(bars, prov)
     return problems
 

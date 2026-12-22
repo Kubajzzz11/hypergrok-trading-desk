@@ -457,6 +457,49 @@ class FailClosedTest(unittest.TestCase):
         contradictory = dataclasses.replace(funded, provenance=dataclasses.replace(funded.provenance, funding_requested=False, funding_expected=None, funding_observed=None))
         self.assert_rejected(reads, contradictory, "funding present, not requested", "not requested")
 
+    def test_funding_metadata_types_fail_closed(self):
+        reads = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "-1"}]})
+        funded = load(self.rows, funding_hours=8)
+        bare = load(self.rows)
+        self.assertIsNone(bare.provenance.funding_expected)  # the loader's canonical absent form
+        for spec in (reads, self.spec):  # canonical datasets stay accepted, with and without funding
+            self.assertNotEqual(run_backtest(spec, funded, cfg(8, start=2)).verdict, REJECTED)
+            self.assertNotEqual(run_backtest(spec, bare, cfg(8, start=2)).verdict, REJECTED)
+
+        def with_prov(data, **changes):
+            return dataclasses.replace(data, provenance=dataclasses.replace(data.provenance, **changes))
+
+        cases = {
+            "funding_requested is the string 'yes'": (with_prov(funded, funding_requested="yes"), "funding_requested"),
+            "funding_requested is the int 1": (with_prov(funded, funding_requested=1), "funding_requested"),
+            "funding_requested is None": (with_prov(funded, funding_requested=None), "funding_requested"),
+            "absent series with requested=0 (int)": (with_prov(bare, funding_requested=0), "funding_requested"),
+            "requested, counts are bools": (with_prov(funded, funding_expected=True, funding_observed=True), "non-negative integers"),
+            "requested, expected is a bool only": (with_prov(funded, funding_expected=True), "non-negative integers"),
+            "requested, counts are strings": (with_prov(funded, funding_expected="8", funding_observed="8"), "non-negative integers"),
+            "requested, counts are None": (with_prov(funded, funding_expected=None, funding_observed=None), "non-negative integers"),
+            "requested, counts are negative": (with_prov(funded, funding_expected=-8, funding_observed=-8), "non-negative integers"),
+            "requested, counts are floats": (with_prov(funded, funding_expected=8.0, funding_observed=8.0), "non-negative integers"),
+            "not requested, expected is 0": (with_prov(bare, funding_expected=0), "must be None"),
+            "not requested, observed is 0": (with_prov(bare, funding_observed=0), "must be None"),
+            "not requested, observed is False": (with_prov(bare, funding_observed=False), "must be None"),
+            "not requested, both counts set": (with_prov(bare, funding_expected=8, funding_observed=8), "must be None"),
+        }
+        for label, (data, word) in cases.items():
+            self.assert_rejected(reads, data, label, word)
+            self.assert_rejected(self.spec, data, label + " (strategy without funding)", word)
+
+        # A bool equals the int 1, so equality alone would accept it; the type check runs first. (A hourly
+        # count of 1 cannot be built with two or more hourly bars, so this is pinned on the helper too.)
+        self.assertFalse(eng._is_int(True))
+        self.assertTrue(eng._is_int(1))
+        # well-typed but wrong counts remain NO RESULT, not REJECTED
+        wrong = with_prov(funded, funding_expected=7, funding_observed=7)
+        self.assertEqual(run_backtest(reads, wrong, cfg(8, start=2)).verdict, NO_RESULT)
+        # absent funding with a strategy that reads it is NO RESULT; one that does not is unaffected
+        self.assertEqual(run_backtest(reads, bare, cfg(8, start=2)).verdict, NO_RESULT)
+        self.assertGreater(run_backtest(doc(entry_long=ALWAYS), bare, cfg(8, start=2)).decisions, 0)
+
     def test_dataset_source_is_part_of_the_engine_identity(self):
         result = run_backtest(self.spec, self.data, cfg(8))
         self.assertIn("dataset.py", {name for name, _ in result.engine_source_files})
