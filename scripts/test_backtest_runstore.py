@@ -1333,6 +1333,47 @@ class V3WriterTest(V3Base):
         loaded = load_run(self.root, self.save().run_id)
         self.assertEqual(loaded.reproducibility["runtime"]["observed_at_write_only"][0], "decimal_backend")
 
+    def test_result_handed_to_a_writer_with_a_different_backend_and_context_is_labelled_observed_at_write_only(self):
+        """Simulates another writer process: same four bound pairs, different backend and unbound Decimal fields.
+
+        The writer cannot detect this (the result carries only four runtime pairs), so the record is written. The test
+        shows the stored values are the writer's, differ from the computing process's, and are all labelled as such."""
+        import copy
+        real = repro.collect_runtime_evidence()
+        other = copy.deepcopy(real)
+        other["decimal_backend"] = "pydecimal" if real["decimal_backend"] == "libmpdec" else "libmpdec"
+        ctx = other["decimal_context"]
+        ctx.update(emin=ctx["emin"] + 7, emax=ctx["emax"] - 7, capitals=1 - ctx["capitals"], clamp=1 - ctx["clamp"],
+                   traps=sorted(set(ctx["traps"]) | {"Inexact"}))
+        # The four result-bound pairs are unchanged, so the writer has nothing to refuse on.
+        self.assertEqual((ctx["prec"], ctx["rounding"]), (real["decimal_context"]["prec"], real["decimal_context"]["rounding"]))
+        self.assertEqual(dict(self.result.runtime)["decimal_precision"], str(ctx["prec"]))
+        self.assertEqual(dict(self.result.runtime)["decimal_rounding"], ctx["rounding"])
+        self.assertNotEqual(other["decimal_backend"], real["decimal_backend"])
+        self.assertNotEqual(ctx, real["decimal_context"])
+        # The other process would have imported backtest_repro with its own context, so its import snapshot matches it.
+        with patch.object(repro, "collect_runtime_evidence", return_value=other), \
+                patch.object(repro, "_IMPORT_DECIMAL_CONTEXT", ctx):
+            stored = self.save()
+        loaded = load_run(self.root, stored.run_id)
+        rt = loaded.reproducibility["runtime"]
+        # Exact stored values are the writer's, not the computing process's.
+        self.assertEqual(rt["decimal_backend"], other["decimal_backend"])
+        self.assertEqual(rt["decimal_context"], ctx)
+        self.assertNotEqual(rt["decimal_backend"], real["decimal_backend"])
+        self.assertNotEqual(rt["decimal_context"], real["decimal_context"])
+        # Bound pairs still come from the result and agree with the record.
+        self.assertEqual((rt["python_version"], rt["python_implementation"]), (dict(self.result.runtime)["python_version"], dict(self.result.runtime)["python_implementation"]))
+        # Every unbound field is named in the marker list, and the limitation text says so.
+        self.assertEqual(rt["observed_at_write_only"], ["decimal_backend", "decimal_context.emin", "decimal_context.emax",
+                                                        "decimal_context.capitals", "decimal_context.clamp", "decimal_context.traps"])
+        self.assertEqual(set(rt["decimal_context"]) - {"prec", "rounding"}, {"emin", "emax", "capitals", "clamp", "traps"})
+        self.assertIn("The Decimal backend, Emin, Emax, capitals, clamp and traps were observed when the record was written, "
+                      "may not be those of the process that computed the result, and are listed in runtime.observed_at_write_only",
+                      " ".join(loaded.storage_limitations))
+        # The marker cannot be dropped or emptied to imply the values describe the run.
+        self.refused(lambda b: b["reproducibility"]["runtime"].pop("observed_at_write_only"))
+
     def test_collection_does_not_live_in_the_engine_and_the_engine_identity_is_unchanged(self):
         import backtest.engine as engine
         text = Path(HERE, "backtest", "engine.py").read_text()
