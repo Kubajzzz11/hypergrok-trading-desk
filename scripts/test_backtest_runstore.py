@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 from decimal import Decimal as D
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -599,7 +600,7 @@ class IntegrityTest(Base):
         return str(ctx.exception)
 
     def test_unknown_or_malformed_versions_are_unsupported(self):
-        for version in (0, 2, 99, -1, "1", 1.0, True, None, [1]):
+        for version in (0, 3, 99, -1, "1", 1.0, True, None, [1]):
             tree = copy.deepcopy(self.tree)
             tree["format_version"] = version
             self.expect(tree, RunIntegrityError if isinstance(version, float) else RunUnsupportedError)  # a float never parses
@@ -607,7 +608,7 @@ class IntegrityTest(Base):
         del tree["format_version"]
         self.assertIn("format_version", self.expect(tree))
         tree = copy.deepcopy(self.tree)
-        tree["format_version"] = 2
+        tree["format_version"] = 3
         tree["something"] = "from the future"
         self.expect(tree, RunUnsupportedError)  # a future shape is reported as unsupported, not as a corrupt v1 record
 
@@ -631,7 +632,7 @@ class IntegrityTest(Base):
             b"": "record", b"null": "must be a JSON object", b"[]": "must be a JSON object", b"{": "not valid JSON", b"\xff\xfe": "UTF-8",
             canonical[:-1] + b',"run_id":"run-' + b"0" * 32 + b'"}': "duplicate key",
             canonical.replace(b'"decisions":', b'"decisions":NaN,"x":', 1): "non-finite",
-            canonical.replace(b'"format_version":1', b'"format_version":1.0'): "floating-point",
+            canonical.replace(b'"format_version":2', b'"format_version":2.0'): "floating-point",
             b"[" * 100000 + b"]" * 100000: None,  # the message differs by Python version: a list root, or too deep
             b'{"format_version":1,"run_id":"run-' + b"0" * 32 + b'","body_sha256":"' + b"0" * 64 + b'","body":' + b"[" * 100000 + b"]" * 100000 + b"}": None,
             b"{" * 100000: None,
@@ -749,6 +750,305 @@ class HygieneTest(Base):
         from backtest.engine import OpenPosition, Trade
         self.assertEqual(set(runstore._TRADE_KINDS), {f.name for f in dataclasses.fields(Trade)})
         self.assertEqual(set(runstore._OPEN_KINDS), {f.name for f in dataclasses.fields(OpenPosition)})
+
+
+# A format_version 1 record written by the code before source identity v2 (engine_version stage1-pr5-v1), verbatim.
+LEGACY_V1_RECORD = (
+    '{"body":{"git_commit":{"reason":"child processes are prohibited in Stage 1, so the git commit cannot be read","status":"unavailable"},"record_kind":"hypergrok.backtest.run","result":{"config":[["initial_equity","1"],["taker_fee_bps","0"],["slippage_bps","0"],["score_start_ms","0"],["score_end_ms","0"]],"config_sha256":null,"counters":[],"dataset_files":[["candles.csv","db9bb4fd0d2c6dda7396c0e8020b758b90a0c26773187f6079219a0b74e34139"],["manifest.json","6c0713df65eab272600fd93de4e3594b316a452809c55bc03ee1082a06aab894"],["sources.json","bab13673755c361c48272b1213cb5e2833364e76e083af2041dce886f92bde08"]],"decisions":0,"engine_source_files":[["engine.py","326e8d98f6b3036fa87c47fda477bb413ad59af06be563450169499a884d62c3"],["evaluator.py","e6aec2c4e2f765bfbe494489ceebddf25f354f47c23a9cf8d8e0dabca2b8c457"],["dsl.py","0a041caa2e12ee3d222e9ed47cd862679eb2d64ad399da2e0c2300029e5824b9"],["dataset.py","0e4ea2804ef3d87a9c82ec1968c1e8c99b541870847c9df55ff55af685eb6ed2"]],"engine_source_sha256":"0b26de18fe01b63ec2b2942a27039aa037cac261da93c1d1461a9850e80f7c1a","engine_version":"stage1-pr5-v1","equity_curve":[],"g7_status":"run evidence returned in memory only; durable run-directory storage and the engine git commit are a follow-up requirement","limitations":["Funding cash flow not modelled; funding_rate is a signal input only (docs/STAGE1_DECISIONS.md 3.1).","Fee schedule and slippage are the explicit inputs given; neither is verified against any exchange.","OHLC ambiguity: when one bar touches both stop and target the stop is assumed first. Stop and target fills have no known time inside their bar.","Candles do not reconstruct spreads, liquidity, queue position, partial fills or latency. Fills are not claimed to be realistic.","No exchange liquidation, margin or leverage is modelled. Entries that cannot be funded from realised equity are rejected.","No lot-size or tick rounding. Decimal arithmetic uses the evaluator\'s 50-digit context.","Max drawdown is sampled at simulated bar closes on marked equity; intrabar drawdown is not seen.","A position open at the end of the scoring interval is marked at the last simulated close, not closed, and is excluded from completed-trade statistics.","The whole scoring interval is a single fold. No holdout or out-of-sample split exists, so the 100-trade threshold is not evaluated and the highest verdict is EXPLORATORY.","Hashes show internal consistency only. G-7 is not fully satisfied: results are not durably stored and no git commit is recorded (follow-up requirement).","A backtest describes this data under these assumptions. It does not show future profitability."],"manifest_sha256":"6c0713df65eab272600fd93de4e3594b316a452809c55bc03ee1082a06aab894","metrics":[],"open_position":null,"reasons":["score_start_ms must be less than score_end_ms"],"runtime":[["python_version","3.14.4"],["python_implementation","cpython"],["decimal_precision","50"],["decimal_rounding","ROUND_HALF_EVEN"]],"simulated_bars":0,"strategy_content":"{\\"bar_lookback\\":0,\\"definitions\\":[],\\"dsl_version\\":1,\\"entry_long\\":{\\"op\\":\\"eq\\",\\"operands\\":[{\\"op\\":\\"bar\\",\\"operands\\":[],\\"params\\":[[\\"field\\",\\"close\\"],[\\"offset\\",0]]},{\\"op\\":\\"const\\",\\"operands\\":[],\\"params\\":[[\\"value\\",{\\"decimal\\":\\"110\\"}]]}],\\"params\\":[]},\\"entry_short\\":null,\\"exit\\":null,\\"funding_lookback\\":0,\\"name\\":\\"fixture\\",\\"node_count\\":3,\\"sizing\\":{\\"mode\\":\\"fixed_notional\\",\\"value\\":{\\"decimal\\":\\"1000\\"}},\\"stop\\":{\\"kind\\":\\"percent\\",\\"value\\":{\\"decimal\\":\\"5\\"},\\"window\\":null},\\"take_profit\\":null}","strategy_name":"fixture","strategy_sha256":"d4ecbd6439c15d359fe1692f479a0a695723213d5e3967d5aabb4f274afcdeeb","trades":[],"verdict":"NO RESULT / INSUFFICIENT DATA"},"source_evidence":{"complete_source_snapshot":false,"covers":["engine.py","evaluator.py","dsl.py","dataset.py"],"dataset_bytes_stored":false,"kind":"source_hashes_only","replayable_from_record_alone":false},"storage_limitations":["This record is local-file bookkeeping. It is not tamper-proof and cannot prove trusted first-read provenance: anyone who can write the directory can delete a run or rewrite it with consistent hashes.","Append-only behaviour is not enforced. Only accidental overwrite is refused, and only inconsistent edits are detected.","The git commit is unavailable (child processes are prohibited in Stage 1). The engine source hash covers only the listed engine files and is not a complete source snapshot.","The dataset bytes and the engine source are not stored. Replay needs the dataset bundle matching the stored hashes and the engine source matching the stored hash.","A stored run is evidence about one dataset under stated assumptions. It is not a Risk PASS or trade approval and does not show future profitability."],"storage_status":{"meaning":"written before atomic publication; this record cannot attest its own publication or durability","status":"pending_publication"}},"body_sha256":"5e19997c606c7844598ac3b0fcb849f753ec680e134fc32dd46078f98ad36f96","format_version":1,"run_id":"run-5e19997c606c7844598ac3b0fcb849f7"}'
+).encode("ascii")
+LEGACY_V1_RUN_ID = "run-5e19997c606c7844598ac3b0fcb849f7"
+LEGACY_V1_DIGEST = "0b26de18fe01b63ec2b2942a27039aa037cac261da93c1d1461a9850e80f7c1a"
+
+
+def rehash(tree):
+    """Re-seal an edited record so only the field under test can be the reason it is refused."""
+    body = runstore._canonical_bytes(tree["body"])
+    tree["body_sha256"] = runstore._sha256_bytes(body)
+    tree["run_id"] = "run-" + tree["body_sha256"][:32]
+    return runstore._canonical_bytes(tree)
+
+
+def flip(h):
+    return ("0" if h[0] != "0" else "1") + h[1:]
+
+
+class SourceIdentityV2Test(Base):
+    def tree(self):
+        return json.loads(self.raw(self.save()))
+
+    def refused(self, mutate, error=RunIntegrityError):
+        tree = self.tree()
+        mutate(tree["body"])
+        with self.assertRaises(error):
+            runstore.decode_record(rehash(tree))
+        for name in self.listing():
+            os.unlink(self.path(name))
+
+    def test_new_records_are_v2_with_separate_engine_loader_and_storage_identities(self):
+        stored = load_run(self.root, self.save())
+        self.assertEqual((stored.format_version, stored.source_scheme), (2, "hypergrok.engine-source.v2"))
+        self.assertEqual({n for n, _ in stored.source_components}, {"dataset_loader", "storage"})
+        body = json.loads(self.raw(stored.run_id))["body"]
+        comps = body["source_identity"]["components"]
+        self.assertEqual([p for p, _ in comps["storage"]["files"]], ["backtest/runstore.py"])
+        self.assertEqual([p for p, _ in comps["dataset_loader"]["files"]], ["backtest/dataset.py", "dataset_core.py"])
+        engine_paths = [p for p, _ in body["result"]["engine_source_files"]]
+        self.assertIn("dataset_core.py", engine_paths)
+        self.assertNotIn("backtest/runstore.py", engine_paths)
+        self.assertTrue(body["source_evidence"]["identity_is_not_replayability"])
+        self.assertFalse(body["source_evidence"]["replayable_from_record_alone"])
+        self.assertEqual(runstore.compare_local_source(stored), ())
+
+    def test_storage_only_change_moves_storage_identity_and_not_the_engine_identity(self):
+        first = load_run(self.root, self.save())
+        original = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda path: original(path) + (b" " if path.name == "runstore.py" else b"")):
+            with tempfile.TemporaryDirectory() as other:
+                second = load_run(other, save_run(other, self.result))
+            self.assertTrue(runstore.compare_local_source(first))  # local storage source now differs from the record
+        a, b = dict(first.source_components), dict(second.source_components)
+        self.assertEqual(a["dataset_loader"], b["dataset_loader"])
+        self.assertNotEqual(a["storage"], b["storage"])
+        self.assertEqual(first.result.engine_source_sha256, second.result.engine_source_sha256)
+
+    def test_local_source_comparison_reports_each_changed_path_without_invalidating_the_record(self):
+        stored = load_run(self.root, self.save())
+        original = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda path: original(path) + (b" " if path.name == "dataset_core.py" else b"")):
+            problems = runstore.compare_local_source(stored)
+        self.assertIn("dataset_core.py: local bytes differ from the recorded hash", problems)
+        self.assertTrue(any(line.startswith("dataset_loader:") for line in problems))
+        self.assertEqual(len(problems), 2)
+        self.assertEqual(load_run(self.root, stored.run_id).result, self.result)
+
+    def test_v2_tampering_with_manifest_components_or_scheme_is_refused(self):
+        def comp(b, name):
+            return b["source_identity"]["components"][name]
+        cases = {
+            "engine file hash": lambda b: b["result"]["engine_source_files"][0].__setitem__(1, flip(b["result"]["engine_source_files"][0][1])),
+            "engine digest": lambda b: b["result"].__setitem__("engine_source_sha256", flip(b["result"]["engine_source_sha256"])),
+            "engine path": lambda b: b["result"]["engine_source_files"][0].__setitem__(0, "backtest/__init__.pyc"),
+            "engine duplicate": lambda b: b["result"]["engine_source_files"].append(list(b["result"]["engine_source_files"][-1])),
+            "engine unsorted": lambda b: b["result"]["engine_source_files"].reverse(),
+            "engine dropped file": lambda b: b["result"]["engine_source_files"].pop(),
+            "engine v1 formula": lambda b: b["result"].__setitem__("engine_source_sha256", runstore._engine.legacy_source_digest(
+                [tuple(e) for e in b["result"]["engine_source_files"]])),
+            "loader digest": lambda b: comp(b, "dataset_loader").__setitem__("sha256", flip(comp(b, "dataset_loader")["sha256"])),
+            "loader file not in engine": lambda b: comp(b, "dataset_loader")["files"].__setitem__(0, ["backtest/other.py", "a" * 64]),
+            "loader empty": lambda b: comp(b, "dataset_loader").__setitem__("files", []),
+            "storage digest": lambda b: comp(b, "storage").__setitem__("sha256", flip(comp(b, "storage")["sha256"])),
+            "storage file hash": lambda b: comp(b, "storage")["files"][0].__setitem__(1, flip(comp(b, "storage")["files"][0][1])),
+            "storage inside engine": lambda b: comp(b, "storage").update(
+                files=[b["result"]["engine_source_files"][0]], sha256=runstore._engine.source_manifest_digest(
+                    runstore._engine.STORAGE_SCHEME, [tuple(b["result"]["engine_source_files"][0])])),
+            "storage null": lambda b: b["source_identity"]["components"].__setitem__("storage", None),
+            "loader null": lambda b: b["source_identity"]["components"].__setitem__("dataset_loader", None),
+            "extra component": lambda b: b["source_identity"]["components"].__setitem__("extra", None),
+            "missing component": lambda b: b["source_identity"]["components"].pop("storage"),
+            "source_identity missing": lambda b: b.pop("source_identity"),
+            "source_identity extra key": lambda b: b["source_identity"].__setitem__("note", "x"),
+            "evidence is the v1 statement": lambda b: b.__setitem__("source_evidence", dict(runstore.SOURCE_EVIDENCE_V1)),
+            "evidence claims replayable": lambda b: b["source_evidence"].__setitem__("replayable_from_record_alone", True),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+
+    def test_unknown_scheme_versions_are_unsupported_not_corrupt(self):
+        self.refused(lambda b: b["source_identity"].__setitem__("scheme", "hypergrok.engine-source.v3"), RunUnsupportedError)
+        self.refused(lambda b: b["source_identity"]["components"]["storage"].__setitem__("scheme", "hypergrok.storage-source.v2"), RunUnsupportedError)
+        self.refused(lambda b: b["source_identity"]["components"]["dataset_loader"].__setitem__("scheme", "x"), RunUnsupportedError)
+
+    def test_a_result_without_engine_identity_must_have_null_components(self):
+        failed = tamper(self.result, engine_source_files=(), engine_source_sha256=None)
+        stored = load_run(self.root, save_run(self.root, failed))
+        self.assertEqual(stored.source_components, ())
+        tree = json.loads(runstore._encode_record(failed)[1])
+        donor = json.loads(runstore._encode_record(self.result)[1])
+        tree["body"]["source_identity"]["components"]["storage"] = donor["body"]["source_identity"]["components"]["storage"]
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+
+    def test_save_refuses_a_result_that_is_not_the_current_engine_manifest_or_when_storage_cannot_be_hashed(self):
+        short = self.result.engine_source_files[:-1]
+        stale = tamper(self.result, engine_source_files=short,
+                       engine_source_sha256=runstore._engine.source_manifest_digest(runstore._engine.ENGINE_SCHEME, short))
+        with self.assertRaises(RunStoreError):
+            save_run(self.root, stale)
+        with patch.object(runstore._engine, "storage_sources", side_effect=OSError("gone")):
+            with self.assertRaises(RunStoreError):
+                save_run(self.root, self.result)
+        self.assertEqual(self.listing(), [])
+
+
+class SourceIdentityCorrectionsTest(Base):
+    """Audit findings 1 and 2: exact loader/engine and storage manifest relationships. Offline, synthetic."""
+    def comp(self, b, name):
+        return b["source_identity"]["components"][name]
+
+    def set_files(self, b, name, files):
+        scheme = runstore._engine.LOADER_SCHEME if name == "dataset_loader" else runstore._engine.STORAGE_SCHEME
+        c = self.comp(b, name)
+        c["files"] = files
+        c["sha256"] = runstore._engine.source_manifest_digest(scheme, [tuple(e) for e in files])  # internally consistent digest
+
+    def refused(self, mutate, error=RunIntegrityError):
+        tree = json.loads(self.raw(self.save()))
+        mutate(tree["body"])
+        with self.assertRaises(error):
+            runstore.decode_record(rehash(tree))
+        for name in self.listing():
+            os.unlink(self.path(name))
+
+    def test_loader_manifest_must_equal_the_engine_entries_exactly(self):
+        def digest_changed(b):  # same paths, one digest differs from the engine entry, component digest recomputed
+            files = [list(e) for e in self.comp(b, "dataset_loader")["files"]]
+            files[0][1] = flip(files[0][1])
+            self.set_files(b, "dataset_loader", files)
+
+        def omitted(b):
+            self.set_files(b, "dataset_loader", self.comp(b, "dataset_loader")["files"][:1])
+
+        def added(b):  # a real engine entry that is not a declared loader path
+            extra = next(e for e in b["result"]["engine_source_files"] if e[0] == "backtest/dsl.py")
+            self.set_files(b, "dataset_loader", sorted(self.comp(b, "dataset_loader")["files"] + [extra]))
+
+        def duplicated(b):
+            files = self.comp(b, "dataset_loader")["files"]
+            c = self.comp(b, "dataset_loader")
+            c["files"] = files + [files[-1]]
+            c["sha256"] = "0" * 64
+        cases = {"digest mismatch": digest_changed, "path omitted": omitted, "path added": added, "duplicate": duplicated,
+                 "swapped": lambda b: self.comp(b, "dataset_loader").update(files=self.comp(b, "dataset_loader")["files"][::-1])}
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+
+    def set_engine_files(self, b, files):
+        b["result"]["engine_source_files"] = files
+        try:  # internally consistent digest where the scheme allows one; otherwise a bogus one (refused either way)
+            digest = runstore._engine.source_manifest_digest(runstore._engine.ENGINE_SCHEME, [tuple(e) for e in files])
+        except Exception:
+            digest = "0" * 64
+        b["result"]["engine_source_sha256"] = digest
+
+    def test_engine_manifest_must_be_exactly_the_declared_paths(self):
+        paths = runstore._engine.ENGINE_SOURCE_PATHS
+        engine = lambda b: [list(e) for e in b["result"]["engine_source_files"]]
+        cases = {}
+        for i, path in enumerate(paths):
+            cases["omitted " + path] = lambda b, i=i: self.set_engine_files(b, engine(b)[:i] + engine(b)[i + 1:])
+        cases["extra path"] = lambda b: self.set_engine_files(b, sorted(engine(b) + [["zz_extra.py", "a" * 64]]))
+        cases["renamed path"] = lambda b: self.set_engine_files(b, [["aa_" + e[0], e[1]] if k == 0 else e for k, e in enumerate(engine(b))])
+        cases["duplicate"] = lambda b: self.set_engine_files(b, engine(b) + [engine(b)[-1]])
+        cases["unsorted"] = lambda b: self.set_engine_files(b, engine(b)[::-1])
+        cases["empty"] = lambda b: self.set_engine_files(b, [])
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+        stored = load_run(self.root, self.save())  # an ordinary valid v2 record still saves, decodes and loads
+        self.assertEqual((stored.format_version, stored.result), (2, self.result))
+
+    def test_storage_manifest_must_be_the_declared_one(self):
+        runstore_entry = lambda b: self.comp(b, "storage")["files"][0]
+        dsl_entry = lambda b: next(e for e in b["result"]["engine_source_files"] if e[0] == "backtest/dsl.py")
+        cases = {
+            "omitted": lambda b: self.comp(b, "storage").update(files=[], sha256="0" * 64),
+            "added": lambda b: self.set_files(b, "storage", [runstore_entry(b), ["zz_extra.py", "a" * 64]]),
+            "renamed": lambda b: self.set_files(b, "storage", [["backtest/other.py", runstore_entry(b)[1]]]),
+            "engine file instead": lambda b: self.set_files(b, "storage", [dsl_entry(b)]),
+            "digest mismatch": lambda b: self.comp(b, "storage").__setitem__("sha256", flip(self.comp(b, "storage")["sha256"])),
+            "malformed path": lambda b: self.comp(b, "storage").__setitem__("files", [["../runstore.py", "a" * 64]]),
+            "duplicate": lambda b: self.comp(b, "storage").__setitem__("files", [runstore_entry(b), runstore_entry(b)]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.refused(mutate)
+
+    def test_save_builds_only_from_the_declared_storage_manifest(self):
+        eng = runstore._engine
+        for declared in ((), ("backtest/dsl.py", "backtest/runstore.py"), ("backtest/evaluator.py",), ("backtest/runstore.py", "backtest/nope.py")):
+            with self.subTest(declared):
+                with patch.object(eng, "STORAGE_SOURCE_PATHS", declared):
+                    with self.assertRaises((RunStoreError, RunIntegrityError)):
+                        save_run(self.root, self.result)
+                self.assertEqual(self.listing(), [])
+        stored = load_run(self.root, self.save())  # an ordinary valid v2 record still saves, decodes and loads
+        self.assertEqual((stored.format_version, stored.result), (2, self.result))
+
+    def test_local_comparison_uses_the_current_declared_manifests_and_reports_each_path(self):
+        eng = runstore._engine
+        stored = load_run(self.root, self.save())
+        self.assertEqual(runstore.compare_local_source(stored), ())
+        with patch.object(eng, "STORAGE_SOURCE_PATHS", ("backtest/dsl.py", "backtest/runstore.py")):
+            self.assertIn("storage: backtest/dsl.py: in the current manifest but missing from the record", runstore.compare_local_source(stored))
+        with patch.object(eng, "STORAGE_SOURCE_PATHS", ("backtest/evaluator.py",)):
+            self.assertIn("storage: backtest/runstore.py: in the record but not in the current manifest", runstore.compare_local_source(stored))
+        with patch.object(eng, "LOADER_SOURCE_PATHS", ("backtest/dataset.py",)):
+            self.assertIn("dataset_loader: dataset_core.py: in the record but not in the current manifest", runstore.compare_local_source(stored))
+        with patch.object(eng, "ENGINE_SOURCE_PATHS", eng.ENGINE_SOURCE_PATHS + ("backtest/new_module.py",)):
+            self.assertIn("engine: backtest/new_module.py: in the current manifest but missing from the record", runstore.compare_local_source(stored))
+        omitted = dataclasses.replace(stored, source_component_files=tuple((n, ()) for n, _ in stored.source_component_files))
+        lines = runstore.compare_local_source(omitted)  # a record with its storage file omitted is reported, not accepted
+        self.assertIn("storage: backtest/runstore.py: in the current manifest but missing from the record", lines)
+
+    def test_local_comparison_reports_a_changed_or_unreadable_local_storage_file(self):
+        stored = load_run(self.root, self.save())
+        original = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda path: original(path) + (b" " if path.name == "runstore.py" else b"")):
+            self.assertIn("backtest/runstore.py: local bytes differ from the recorded hash", runstore.compare_local_source(stored))
+        with patch.object(Path, "is_file", lambda path: False):
+            lines = runstore.compare_local_source(stored)
+        self.assertIn("backtest/runstore.py: unreadable or not a regular local file", lines)
+        self.assertFalse([l for l in lines if str(Path(__file__).parent) in l])
+
+
+class LegacyV1Test(unittest.TestCase):
+    def test_a_stored_v1_record_decodes_and_verifies_exactly_as_before(self):
+        stored = runstore.decode_record(LEGACY_V1_RECORD, LEGACY_V1_RUN_ID)
+        self.assertEqual((stored.format_version, stored.run_id, stored.source_scheme), (1, LEGACY_V1_RUN_ID, "legacy-v1"))
+        self.assertEqual(stored.source_components, ())
+        self.assertEqual(stored.result.engine_source_sha256, LEGACY_V1_DIGEST)
+        self.assertEqual([n for n, _ in stored.result.engine_source_files], ["engine.py", "evaluator.py", "dsl.py", "dataset.py"])
+        self.assertEqual(stored.result.engine_version, "stage1-pr5-v1")
+        self.assertEqual(runstore._canonical_bytes(json.loads(LEGACY_V1_RECORD)), LEGACY_V1_RECORD)  # byte-canonical, never rewritten
+
+    def test_a_v1_record_loads_from_disk_and_is_not_given_a_v2_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, LEGACY_V1_RUN_ID + ".json"), "wb") as handle:
+                handle.write(LEGACY_V1_RECORD)
+            stored = load_run(root, LEGACY_V1_RUN_ID)
+        self.assertEqual(stored.source_scheme, "legacy-v1")
+        self.assertNotIn(b"source_identity", LEGACY_V1_RECORD)
+        self.assertNotIn(b"dataset_core", LEGACY_V1_RECORD)
+        problems = runstore.compare_local_source(stored)  # legacy names map to backtest/<name>; the sources have moved on
+        self.assertTrue(any(line.startswith("backtest/engine.py:") for line in problems))
+
+    def test_v1_verification_is_not_loosened_or_reinterpreted(self):
+        def refused(mutate):
+            tree = json.loads(LEGACY_V1_RECORD)
+            mutate(tree["body"])
+            with self.assertRaises(RunIntegrityError):
+                runstore.decode_record(rehash(tree))
+        refused(lambda b: b["result"].__setitem__("engine_source_sha256", "0" * 64))
+        refused(lambda b: b["result"]["engine_source_files"][0].__setitem__(1, "0" * 64))
+        refused(lambda b: b["result"]["engine_source_files"].reverse())  # the original order is part of the v1 contract
+        refused(lambda b: b.__setitem__("source_evidence", dict(runstore.SOURCE_EVIDENCE_V2)))
+        refused(lambda b: b.__setitem__("source_identity", {}))
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(LEGACY_V1_RECORD, "run-" + "0" * 32)
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(LEGACY_V1_RECORD[:-1] + b" }")
+
+    def test_a_record_cannot_be_relabelled_between_v1_and_v2(self):
+        tree = json.loads(runstore._encode_record(trade_result())[1])
+        tree["format_version"] = 1
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+        tree = json.loads(LEGACY_V1_RECORD)
+        tree["format_version"] = 2
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
 
 
 if __name__ == "__main__":

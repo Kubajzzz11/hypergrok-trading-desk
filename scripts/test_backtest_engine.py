@@ -502,9 +502,10 @@ class FailClosedTest(unittest.TestCase):
 
     def test_dataset_source_is_part_of_the_engine_identity(self):
         result = run_backtest(self.spec, self.data, cfg(8))
-        self.assertIn("dataset.py", {name for name, _ in result.engine_source_files})
-        # dataset_core.py is consumed through dataset.py but is deliberately outside the identity (see 11.9)
-        self.assertNotIn("dataset_core.py", {name for name, _ in result.engine_source_files})
+        names = {name for name, _ in result.engine_source_files}
+        self.assertIn("backtest/dataset.py", names)
+        self.assertIn("dataset_core.py", names)  # consumed through dataset.py, so part of the identity (11.11)
+        self.assertNotIn("backtest/runstore.py", names)  # storage is a separate identity
 
     def test_no_result_never_returns_edge_metrics_as_a_verdict(self):
         result = run_backtest(self.spec, self.data, cfg(8))
@@ -679,7 +680,7 @@ class VerdictAndEvidenceTest(unittest.TestCase):
         self.assertEqual(result.manifest_sha256, data.provenance.manifest_sha256)
         self.assertEqual(len(result.strategy_sha256), 64)
         self.assertEqual(len(result.engine_source_sha256), 64)
-        self.assertEqual({name for name, _ in result.engine_source_files}, set(eng.SOURCE_FILES))
+        self.assertEqual(tuple(name for name, _ in result.engine_source_files), eng.ENGINE_SOURCE_PATHS)
         self.assertEqual(dict(result.config)["taker_fee_bps"], "10")
         self.assertEqual(dict(result.runtime)["python_version"], sys.version.split()[0])
         self.assertIn("funding cash flow not modelled", " ".join(result.limitations).lower())
@@ -746,16 +747,211 @@ class OfflineBoundaryTest(unittest.TestCase):
         tree = ast.parse((Path(HERE) / "backtest" / "engine.py").read_text())
         imported = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
                     for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in (getattr(n, "names", None) or [None])}
-        self.assertEqual(imported, {"hashlib", "json", "sys", "bisect", "dataclasses", "decimal", "pathlib", "typing", "backtest"})
+        self.assertEqual(imported, {"hashlib", "json", "re", "sys", "bisect", "dataclasses", "decimal", "pathlib", "typing", "backtest"})
         reads = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "read_bytes"]
-        self.assertEqual(len(reads), 1)  # only the engine's own SOURCE_FILES are read
-        self.assertEqual(eng.SOURCE_FILES, ("engine.py", "evaluator.py", "dsl.py", "dataset.py"))
+        self.assertEqual(len(reads), 1)  # only the explicit manifests are read, one call site
+        self.assertEqual(eng.LEGACY_SOURCE_FILES, ("engine.py", "evaluator.py", "dsl.py", "dataset.py"))  # v1 never changes
 
     def test_result_has_no_order_or_authority_surface(self):
         names = {f.name for cls in (eng.BacktestResult, eng.Trade, eng.OpenPosition, eng.RunConfig) for f in dataclasses.fields(cls)}
         for word in ("api", "key", "wallet", "secret", "approve", "ticket", "endpoint", "testnet", "mainnet", "live"):
             self.assertFalse([n for n in names if word in n.lower()], word)
         self.assertFalse(hasattr(eng, "place_order"))
+
+
+def local_closure(root, start):
+    """Transitive closure of local (scripts/-relative) modules imported from `start`, found by AST.
+
+    A static guard against a silently omitted dependency. It does NOT see dynamic imports, imports inside
+    strings, or code reached any other way; the package AST guards separately ban importlib, __import__ and
+    exec. It is a drift check, not proof that the manifest is complete.
+    """
+    root, seen, todo = Path(root), set(), [start]
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        for node in ast.walk(ast.parse((root / rel).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                targets = [(a.name, []) for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                targets = [(node.module or "", [a.name for a in node.names])]
+            else:
+                continue
+            for module, names in targets:
+                parts = module.split(".")
+                if parts[0] == "backtest":
+                    todo.append("backtest/__init__.py")
+                    if len(parts) > 1:
+                        todo.append("backtest/" + parts[1] + ".py")
+                    else:
+                        todo += [f"backtest/{n}.py" for n in names if (root / "backtest" / f"{n}.py").is_file()]
+                elif (root / (parts[0] + ".py")).is_file():
+                    todo.append(parts[0] + ".py")
+    return seen
+
+
+class SourceIdentityTest(unittest.TestCase):
+    """docs/STAGE1_DECISIONS.md 11.11. Offline, synthetic. Hashes are bookkeeping, not tamper-proofing."""
+    H = "a" * 64
+
+    def tweak(self, target):
+        original = Path.read_bytes
+
+        def read_bytes(path):
+            data = original(path)
+            return data + b" " if path.name == target.rsplit("/", 1)[-1] and str(path).endswith(target) else data
+        return patch.object(Path, "read_bytes", read_bytes)
+
+    def digests(self):
+        entries, engine = eng._engine_sources()
+        _, loader = eng.loader_sources(entries)
+        _, storage = eng.storage_sources()
+        return dict(entries), engine, loader, storage
+
+    def test_manifest_matches_the_real_import_closure(self):
+        self.assertEqual(local_closure(HERE, "backtest/engine.py"), set(eng.ENGINE_SOURCE_PATHS))
+        self.assertEqual(local_closure(HERE, "backtest/runstore.py") - {"backtest/runstore.py"}, set(eng.ENGINE_SOURCE_PATHS))
+        self.assertTrue(set(eng.LOADER_SOURCE_PATHS) <= set(eng.ENGINE_SOURCE_PATHS))
+        self.assertFalse(set(eng.STORAGE_SOURCE_PATHS) & set(eng.ENGINE_SOURCE_PATHS))
+        self.assertEqual(list(eng.ENGINE_SOURCE_PATHS), sorted(eng.ENGINE_SOURCE_PATHS))
+
+    def test_a_new_or_transitive_local_import_is_not_silently_omitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "backtest").mkdir()
+            (root / "backtest" / "__init__.py").write_text("")
+            (root / "backtest" / "engine.py").write_text("from backtest.dataset import x\n")
+            (root / "backtest" / "dataset.py").write_text("import dataset_core as core\nfrom backtest import helper\n")
+            (root / "backtest" / "helper.py").write_text("import hidden\n")
+            (root / "dataset_core.py").write_text("")
+            (root / "hidden.py").write_text("")
+            found = local_closure(root, "backtest/engine.py")
+        self.assertEqual(found, {"backtest/__init__.py", "backtest/engine.py", "backtest/dataset.py", "dataset_core.py",
+                                 "backtest/helper.py", "hidden.py"})
+        self.assertNotEqual(found, set(eng.ENGINE_SOURCE_PATHS))  # the manifest check would fail
+
+    def test_one_byte_change_moves_exactly_the_covering_identities(self):
+        base_files, engine, loader, storage = self.digests()
+        for path in eng.ENGINE_SOURCE_PATHS:
+            with self.tweak(path):
+                files, e, l, s = self.digests()
+            self.assertEqual([p for p in files if files[p] != base_files[p]], [path])
+            self.assertNotEqual(e, engine, path)
+            self.assertEqual(l != loader, path in eng.LOADER_SOURCE_PATHS, path)
+            self.assertEqual(s, storage, path)  # storage is not affected by computation sources
+        with self.tweak("backtest/runstore.py"):  # a storage-only change
+            files, e, l, s = self.digests()
+        self.assertEqual((files, e, l), (base_files, engine, loader))
+        self.assertNotEqual(s, storage)
+
+    def test_dataset_core_change_changes_the_loader_identity_and_the_run_record_fields(self):
+        _, _, loader, _ = self.digests()
+        with self.tweak("dataset_core.py"):
+            result = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))
+        self.assertNotEqual(eng.loader_sources(result.engine_source_files)[1], loader)
+
+    def test_entries_are_validated_never_normalised(self):
+        h = self.H
+        good = [("a.py", h), ("b/c.py", h)]
+        self.assertEqual(eng.check_source_entries(good), tuple(good))
+        bad = [[("./a.py", h)], [("a//b.py", h)], [("../a.py", h)], [("/a.py", h)], [("a\\b.py", h)], [("A.py", h)],
+               [("\u00e9.py", h)], [("a.txt", h)], [("a.py/", h)], [("a b.py", h)], [("", h)], [("a.py", "A" * 64)], [("a.py", "a" * 63)],
+               [("a.py", h), ("a.py", h)], [("b.py", h), ("a.py", h)], [("a.py",)], [("a.py", h, h)], [("a.py", 1)], [None], ["a.py"]]
+        for entries in bad:
+            with self.assertRaises(ValueError, msg=str(entries)):
+                eng.check_source_entries(entries)
+            with self.assertRaises(ValueError, msg=str(entries)):
+                eng.source_manifest_digest(eng.ENGINE_SCHEME, entries)
+
+    def test_digest_is_domain_separated_length_prefixed_and_matches_the_documented_preimage(self):
+        entries = (("backtest/a.py", self.H), ("z.py", "b" * 64))
+        text = "hypergrok.engine-source.v2\n" + f"13:backtest/a.py {self.H}\n" + f"4:z.py {'b' * 64}\n"
+        self.assertEqual(eng.source_manifest_digest(eng.ENGINE_SCHEME, entries), eng._sha256(text))
+        schemes = {eng.source_manifest_digest(s, entries) for s in (eng.ENGINE_SCHEME, eng.LOADER_SCHEME, eng.STORAGE_SCHEME, "x.v3")}
+        self.assertEqual(len(schemes), 4)
+        self.assertNotEqual(eng.legacy_source_digest(entries), eng.source_manifest_digest(eng.ENGINE_SCHEME, entries))
+        self.assertNotIn(eng.source_manifest_digest(eng.ENGINE_SCHEME, entries), text)  # no self-reference
+
+    def test_legacy_v1_formula_is_unchanged(self):
+        entries = (("engine.py", "326e8d98f6b3036fa87c47fda477bb413ad59af06be563450169499a884d62c3"),
+                   ("evaluator.py", "e6aec2c4e2f765bfbe494489ceebddf25f354f47c23a9cf8d8e0dabca2b8c457"),
+                   ("dsl.py", "0a041caa2e12ee3d222e9ed47cd862679eb2d64ad399da2e0c2300029e5824b9"),
+                   ("dataset.py", "0e4ea2804ef3d87a9c82ec1968c1e8c99b541870847c9df55ff55af685eb6ed2"))
+        self.assertEqual(eng.legacy_source_digest(entries), "0b26de18fe01b63ec2b2942a27039aa037cac261da93c1d1461a9850e80f7c1a")  # unsorted order, as written
+
+    def test_missing_unreadable_symlinked_or_noncanonical_sources_fail_closed(self):
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError("gone")):
+            with self.assertRaises(OSError):
+                eng._engine_sources()
+            result = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))
+        self.assertIsNone(result.engine_source_sha256)
+        self.assertEqual(result.engine_source_files, ())
+        self.assertEqual(result.verdict, NO_RESULT)
+        original = Path.resolve
+
+        def resolve(path, *args, **kwargs):  # as if backtest/dsl.py were a symlink to elsewhere
+            return Path("/elsewhere/dsl.py") if path.name == "dsl.py" else original(path, *args, **kwargs)
+        with patch.object(Path, "resolve", resolve):
+            with self.assertRaises(OSError):
+                eng.read_source_entries(("backtest/dsl.py",))
+        for rel in ("../x.py", "/etc/passwd", "backtest/../dsl.py", "a\\b.py", "nofile"):
+            with self.assertRaises(OSError):
+                eng.read_source_entries((rel,))
+        with self.assertRaises(OSError):
+            eng.read_source_entries(("backtest/does_not_exist.py",))
+
+    def test_non_regular_symlinked_malformed_and_duplicate_sources_are_refused_without_reading(self):
+        import signal
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "backtest").mkdir()
+            (root / "real").mkdir()
+            (root / "real" / "inner.py").write_text("x = 1\n")
+            (root / "good.py").write_text("x = 1\n")
+            (root / "target.py").write_text("x = 1\n")
+            os.symlink(root / "target.py", root / "link.py")
+            os.symlink(root / "real", root / "linkdir")
+            os.symlink(root / "nowhere.py", root / "dangling.py")
+            (root / "isdir.py").mkdir()
+            fifo = hasattr(os, "mkfifo")
+            if fifo:
+                os.mkfifo(root / "fifo.py")
+            fake = str(root / "backtest" / "engine.py")
+            alarm = hasattr(signal, "alarm")
+            if alarm:
+                signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(AssertionError("source read hung")))
+                signal.alarm(10)
+            try:
+                with patch.object(eng, "__file__", fake):
+                    self.assertEqual([p for p, _ in eng.read_source_entries(("good.py",))], ["good.py"])
+                    refused = ["link.py", "linkdir/inner.py", "dangling.py", "isdir.py", "missing.py"] + (["fifo.py"] if fifo else [])
+                    for rel in refused:
+                        with self.subTest(rel):
+                            with self.assertRaises(OSError) as ctx:
+                                eng.read_source_entries((rel,))
+                            self.assertNotIn(tmp, str(ctx.exception))  # no absolute local path leaks
+                    with patch.object(Path, "read_bytes", side_effect=AssertionError("must not read")):
+                        for rel in ("link.py", "isdir.py") + (("fifo.py",) if fifo else ()):
+                            with self.assertRaises(OSError):
+                                eng.read_source_entries((rel,))
+                    for bad in (("Good.py",), ("a//b.py",), ("./good.py",), ("good.PY",), ("\u00e9.py",), (1,), ("",)):
+                        with self.subTest(bad):
+                            with self.assertRaises(OSError):
+                                eng.read_source_entries(bad)
+                    with self.assertRaises((OSError, ValueError)):
+                        eng.read_source_entries(("good.py", "good.py"))  # duplicate path
+            finally:
+                if alarm:
+                    signal.alarm(0)
+
+    def test_engine_results_are_stable_across_repeated_runs(self):
+        a = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))
+        b = run_backtest(doc(entry_long=ALWAYS), load([FLAT] * 8), cfg(8))
+        self.assertEqual((a.engine_source_files, a.engine_source_sha256), (b.engine_source_files, b.engine_source_sha256))
+        self.assertEqual(a.engine_version, eng.ENGINE_VERSION)
 
 
 if __name__ == "__main__":

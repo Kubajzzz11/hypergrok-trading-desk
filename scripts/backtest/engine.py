@@ -5,8 +5,8 @@ Contract: docs/STAGE1_DECISIONS.md section 11 (and G-3, G-6, G-7, sections 3, 3.
 (backtest.dataset) with an explicit `RunConfig`, and returns one immutable `BacktestResult`.
 
 Offline by construction: no network, exchange SDK, child process, credential or environment read,
-and no eval or dynamic import. Its only file access is reading its own source files to record
-their hash. It places no order, and a result is evidence only: it is not a Risk PASS or trade
+and no eval or dynamic import. Its only file access is reading the explicitly listed source files under scripts/ (ENGINE_SOURCE_PATHS and
+the storage module) to record their hash. It places no order, and a result is evidence only: it is not a Risk PASS or trade
 approval. All run state is local to one call. Inputs are frozen and never mutated.
 
 Nothing is invented: a missing or invalid required input gives NO RESULT / INSUFFICIENT DATA, and
@@ -16,6 +16,7 @@ resolved to the stop and counted.
 """
 import hashlib
 import json
+import re
 import sys
 from bisect import bisect_left
 from dataclasses import asdict, dataclass, is_dataclass
@@ -37,10 +38,28 @@ from backtest.evaluator import (
     evaluate_value,
 )
 
-ENGINE_VERSION = "stage1-pr5-v1"
+ENGINE_VERSION = "stage1-source-identity-v2"
 MIN_COMPLETED_TRADES = 30  # G-6 exploratory threshold
 OOS_EVIDENCE_TRADES = 100  # G-6 stronger-evidence threshold; not evaluable without folds
-SOURCE_FILES = ("engine.py", "evaluator.py", "dsl.py", "dataset.py")
+
+# ---- Source identity (docs/STAGE1_DECISIONS.md 11.9, 11.11) ----------------------------------------
+# Paths are canonical POSIX paths relative to the `scripts/` directory. Three separate identities, each
+# hashed over its own explicit manifest. Source identity is not replayability: a hash is not a snapshot.
+#   engine  : every local module that can change a computed result (import closure of this module,
+#             excluding the storage module)
+#   loader  : the subset that loads, validates and normalises a dataset bundle
+#   storage : the run store, which defines persisted evidence but changes no computed number
+# tests (test_backtest_engine.SourceIdentityTest) check the engine manifest against the real import closure.
+LEGACY_SOURCE_FILES = ("engine.py", "evaluator.py", "dsl.py", "dataset.py")  # format_version 1 records. Never edit.
+ENGINE_SCHEME = "hypergrok.engine-source.v2"
+LOADER_SCHEME = "hypergrok.dataset-loader.v1"
+STORAGE_SCHEME = "hypergrok.storage-source.v1"
+ENGINE_SOURCE_PATHS = ("backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py",
+                       "backtest/evaluator.py", "dataset_core.py")
+LOADER_SOURCE_PATHS = ("backtest/dataset.py", "dataset_core.py")
+STORAGE_SOURCE_PATHS = ("backtest/runstore.py",)
+_PATH_RE = re.compile(r"^(?:[a-z0-9_]+/)*[a-z0-9_]+\.py$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 VERDICT_NO_RESULT = "NO RESULT / INSUFFICIENT DATA"
 VERDICT_EXPLORATORY = "EXPLORATORY"
@@ -218,10 +237,84 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def check_source_entries(entries) -> Tuple[Tuple[str, str], ...]:
+    """Validate manifest entries and return them as a tuple. Raises ValueError, never normalises.
+
+    Each entry is (canonical path, 64 lowercase hex SHA-256). Paths are sorted by byte order and unique:
+    a missing, duplicate, unsorted, absolute, backslashed, dotted, non-ASCII or upper-case path is refused.
+    """
+    out = []
+    for entry in entries:
+        if not (isinstance(entry, (tuple, list)) and len(entry) == 2 and all(isinstance(x, str) for x in entry)):
+            raise ValueError("source entry must be a (path, sha256) pair of strings")
+        path, digest = entry
+        if not _PATH_RE.match(path) or not path.isascii():
+            raise ValueError(f"source path is not canonical: {path!r}")
+        if not _HEX64_RE.match(digest):
+            raise ValueError(f"source hash is not 64 lowercase hex digits: {path}")
+        out.append((path, digest))
+    paths = [p for p, _ in out]
+    if len(set(paths)) != len(paths):
+        raise ValueError("duplicate source path")
+    if paths != sorted(paths):
+        raise ValueError("source paths must be sorted")
+    return tuple(out)
+
+
+def source_manifest_digest(scheme: str, entries) -> str:
+    """SHA-256 of a domain-separated, length-prefixed manifest. The scheme tag is part of the preimage and the
+    manifest never contains its own digest."""
+    parts = [scheme + "\n"] + [f"{len(p)}:{p} {h}\n" for p, h in check_source_entries(entries)]
+    return _sha256("".join(parts))
+
+
+def legacy_source_digest(entries) -> str:
+    """The format_version 1 formula, kept exactly: no domain tag, entries in the stored order."""
+    return _sha256("".join(f"{n}\0{h}\n" for n, h in entries))
+
+
+def read_source_entries(paths) -> Tuple[Tuple[str, str], ...]:
+    """Hash the exact bytes of each listed file under scripts/. Raises OSError (fail closed) when a path is
+    missing, unreadable, not a regular file, or is or reaches its bytes through a symlink. Only the explicit
+    list is read, never a scan. Messages name the manifest path only, never an absolute local path.
+
+    Order: reject a symlink or non-regular file BEFORE reading, so a FIFO or device is never opened (a read
+    would block). The check and the read are separate calls, so a file swapped in between is a TOCTOU gap that
+    this does not close; the hash is bookkeeping about the files seen, not proof of what was imported.
+    """
+    root = Path(__file__).resolve().parent.parent
+    entries = []
+    for rel in sorted(paths):
+        if not isinstance(rel, str) or not _PATH_RE.match(rel) or not rel.isascii():
+            raise OSError("source path is not canonical")
+        target = root / rel
+        if target.is_symlink() or target.resolve() != target:
+            raise OSError(f"{rel}: is a symlink or reaches its bytes through one")
+        if not target.is_file():
+            raise OSError(f"{rel}: not a regular file")
+        try:
+            data = target.read_bytes()
+        except OSError:
+            raise OSError(f"{rel}: unreadable") from None
+        entries.append((rel, hashlib.sha256(data).hexdigest()))
+    return check_source_entries(entries)
+
+
 def _engine_sources() -> Tuple[Tuple[Tuple[str, str], ...], str]:
-    here = Path(__file__).resolve().parent
-    entries = tuple((name, hashlib.sha256((here / name).read_bytes()).hexdigest()) for name in SOURCE_FILES)
-    return entries, _sha256("".join(f"{n}\0{h}\n" for n, h in entries))
+    entries = read_source_entries(ENGINE_SOURCE_PATHS)
+    return entries, source_manifest_digest(ENGINE_SCHEME, entries)
+
+
+def loader_sources(engine_entries) -> Tuple[Tuple[Tuple[str, str], ...], str]:
+    """The dataset-loader component: the engine entries whose path is in LOADER_SOURCE_PATHS."""
+    entries = tuple(e for e in engine_entries if e[0] in LOADER_SOURCE_PATHS)
+    return entries, source_manifest_digest(LOADER_SCHEME, entries)
+
+
+def storage_sources() -> Tuple[Tuple[Tuple[str, str], ...], str]:
+    """The storage identity (backtest/runstore.py), kept apart from the computation identity."""
+    entries = read_source_entries(STORAGE_SOURCE_PATHS)
+    return entries, source_manifest_digest(STORAGE_SCHEME, entries)
 
 
 def _runtime() -> Tuple[Tuple[str, str], ...]:
