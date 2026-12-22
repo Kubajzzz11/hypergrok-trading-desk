@@ -23,7 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from backtest.dataset import LoadedDataset, Provenance
+from backtest.dataset import LoadedDataset, Provenance, core as _core
 from backtest.dsl import ExitRule, Node, StrategySpec
 from backtest.evaluator import (
     DECIMAL_CONTEXT as _C,
@@ -40,7 +40,7 @@ from backtest.evaluator import (
 ENGINE_VERSION = "stage1-pr5-v1"
 MIN_COMPLETED_TRADES = 30  # G-6 exploratory threshold
 OOS_EVIDENCE_TRADES = 100  # G-6 stronger-evidence threshold; not evaluable without folds
-SOURCE_FILES = ("engine.py", "evaluator.py", "dsl.py")
+SOURCE_FILES = ("engine.py", "evaluator.py", "dsl.py", "dataset.py")
 
 VERDICT_NO_RESULT = "NO RESULT / INSUFFICIENT DATA"
 VERDICT_EXPLORATORY = "EXPLORATORY"
@@ -286,9 +286,38 @@ def _dataset_problems(dataset) -> List[str]:
             break
     if prov.status != "complete":
         problems.append("dataset provenance status is not complete")
-    if prov.funding_requested != bool(funding):
-        problems.append("dataset funding disagrees with its provenance")
+    # Funding present although provenance says it was not requested is contradictory. Funding requested
+    # but empty is a missing observation, not an inconsistent object: it is NO RESULT when the strategy
+    # reads funding_rate (funding_schedule_problem) and irrelevant when it does not.
+    if funding and not prov.funding_requested:
+        problems.append("dataset holds funding records although its provenance says funding was not requested")
+    problems += _timeline_problems(bars, prov)
     return problems
+
+
+def _timeline_problems(bars, prov) -> List[str]:
+    """The bars must be exactly the candle timeline the provenance declares (interval, range, counts).
+
+    Interval semantics follow the verified loader (dataset.py `_load_bars`): `start_ms` and `end_ms`
+    are aligned candle boundaries with `end_ms` exclusive, there are `(end - start) / step` candles,
+    and bar `i` closes at `start + (i + 1) * step - 1`.
+    """
+    interval, start, end = prov.interval, prov.start_ms, prov.end_ms
+    step = _core.INTERVALS.get(interval) if isinstance(interval, str) else None
+    if step is None:
+        return ["provenance interval is not a supported candle interval"]
+    if not (_is_int(start) and _is_int(end)) or start < 0 or end <= start or start % step or end % step:
+        return ["provenance start_ms and end_ms are not increasing candle boundaries of the declared interval"]
+    expected = (end - start) // step
+    if not (_is_int(prov.candles_expected) and _is_int(prov.candles_observed)
+            and prov.candles_expected == expected == prov.candles_observed == len(bars)):
+        return [f"candle counts disagree: the declared range needs {expected}, provenance says expected "
+                f"{prov.candles_expected} and observed {prov.candles_observed}, the dataset holds {len(bars)}"]
+    for index, bar in enumerate(bars):
+        if bar.close_time_ms != start + (index + 1) * step - 1:
+            return [f"bars[{index}] closes at {bar.close_time_ms}, not the declared slot close {start + (index + 1) * step - 1}; "
+                    "a bar is shifted, missing, duplicated or outside the declared range"]
+    return []
 
 
 # ---- Simulation ---------------------------------------------------------------------

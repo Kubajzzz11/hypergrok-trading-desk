@@ -387,6 +387,82 @@ class FailClosedTest(unittest.TestCase):
         self.assertEqual((result.verdict, result.trades), (NO_RESULT, ()))
         self.assertIn("failed closed", result.reasons[0])
 
+    def assert_rejected(self, spec, data, label, word):
+        result = run_backtest(spec, data, cfg(8))
+        self.assertEqual(result.verdict, REJECTED, label)
+        self.assertIn(word, " ".join(result.reasons), label)
+        self.assertEqual((result.decisions, result.trades, result.simulated_bars, result.counters, result.equity_curve), (0, (), 0, (), ()), label)
+
+    def test_bars_must_match_the_declared_candle_timeline(self):
+        funded = load(self.rows, funding_hours=8)
+        reads = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "-1"}]})
+        self.assertNotEqual(run_backtest(reads, funded, cfg(8, start=2)).verdict, REJECTED)  # the untampered baseline is accepted
+        bars, prov = funded.bars, funded.provenance
+
+        def shift(bar, ms):
+            return dataclasses.replace(bar, close_time_ms=bar.close_time_ms + ms)
+
+        def with_bars(new_bars, **prov_changes):
+            return dataclasses.replace(funded, bars=tuple(new_bars), provenance=dataclasses.replace(prov, **prov_changes))
+
+        cases = {
+            "one bar shifted by a millisecond": (with_bars(bars[:3] + (shift(bars[3], 1),) + bars[4:]), "bars[3]"),
+            "one bar shifted a whole interval later": (with_bars(bars[:5] + (shift(bars[5], HOUR),) + bars[6:]), "dataset observations are invalid"),
+            "every bar shifted an hour, provenance unchanged": (with_bars([shift(b, HOUR) for b in bars]), "bars[0]"),
+            "a bar missing, provenance counts unchanged": (with_bars(bars[:3] + bars[4:]), "candle counts disagree"),
+            "a bar missing, provenance counts rewritten to match": (with_bars(bars[:3] + bars[4:], candles_expected=7, candles_observed=7), "candle counts disagree"),
+            "a bar missing, range rewritten to match": (with_bars(bars[:3] + bars[4:], candles_expected=7, candles_observed=7, end_ms=prov.end_ms - HOUR), "bars[3]"),
+            "a bar duplicated": (with_bars(bars[:3] + bars[2:3] + bars[3:]), "dataset observations are invalid"),
+            "a duplicated bar replacing the last one": (with_bars(bars[:7] + bars[6:7]), "dataset observations are invalid"),
+            "interval declared as 30m": (with_bars(bars, interval="30m"), "candle counts disagree"),
+            "interval declared as 4h": (with_bars(bars, interval="4h"), ""),
+            "unsupported interval": (with_bars(bars, interval="7h"), "interval"),
+            "interval not a string": (with_bars(bars, interval=["1h"]), "interval"),
+            "range moved an hour, same length": (with_bars(bars, start_ms=prov.start_ms + HOUR, end_ms=prov.end_ms + HOUR), "bars[0]"),
+            "range start not on a candle boundary": (with_bars(bars, start_ms=prov.start_ms + 1), "boundaries"),
+            "range end before start": (with_bars(bars, end_ms=prov.start_ms), "boundaries"),
+            "range bounds not integers": (with_bars(bars, start_ms=str(prov.start_ms)), "boundaries"),
+            "candles_expected disagrees": (with_bars(bars, candles_expected=9), "candle counts disagree"),
+            "candles_observed disagrees": (with_bars(bars, candles_observed=7), "candle counts disagree"),
+            "candle counts are bools": (with_bars(bars, candles_expected=True, candles_observed=True), "candle counts disagree"),
+        }
+        for label, (data, word) in cases.items():
+            self.assert_rejected(reads, data, label, word)
+            self.assert_rejected(self.spec, data, label + " (strategy without funding)", word)
+
+    def test_funding_that_matches_provenance_but_not_the_bars_is_rejected(self):
+        funded = load(self.rows, funding_hours=8)
+        reads = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "-1"}]})
+        prov = dataclasses.replace(funded.provenance, start_ms=funded.provenance.start_ms + HOUR, end_ms=funded.provenance.end_ms + HOUR)
+        moved = tuple(eng.FundingRecord(r.time_ms + HOUR, r.rate) for r in funded.funding)
+        data = dataclasses.replace(funded, funding=moved, provenance=prov)
+        # The funding schedule is complete for the declared range, so only the candle timeline can catch this.
+        self.assertIsNone(eng._Sim(reads, data, cfg(8, start=2)).funding_schedule_problem())
+        self.assert_rejected(reads, data, "funding and range agree with each other but not with the bars", "bars[0]")
+
+    def test_empty_funding_when_requested_is_no_result_not_rejected(self):
+        funded = load(self.rows, funding_hours=8)
+        empty = dataclasses.replace(funded, funding=())
+        reads = doc(entry_long={"gt": [{"funding_rate": {"offset": 0}}, {"const": "-1"}]})
+        result = run_backtest(reads, empty, cfg(8, start=2))
+        self.assertEqual(result.verdict, NO_RESULT)  # the approved missing-data rule, not an inconsistent dataset
+        self.assertIn("funding counts disagree", result.reasons[0])
+        self.assertEqual((result.decisions, result.trades, result.counters, result.equity_curve), (0, (), (), ()))
+        # empty funding with provenance rewritten to say nothing was observed is still NO RESULT
+        zero = dataclasses.replace(empty, provenance=dataclasses.replace(funded.provenance, funding_expected=0, funding_observed=0))
+        self.assertEqual(run_backtest(reads, zero, cfg(8, start=2)).verdict, NO_RESULT)
+        # a strategy that never reads funding_rate is unaffected by the missing observations
+        self.assertGreater(run_backtest(doc(entry_long=ALWAYS), empty, cfg(8, start=2)).decisions, 0)
+        # records present although funding was not requested stays an inconsistent dataset
+        contradictory = dataclasses.replace(funded, provenance=dataclasses.replace(funded.provenance, funding_requested=False, funding_expected=None, funding_observed=None))
+        self.assert_rejected(reads, contradictory, "funding present, not requested", "not requested")
+
+    def test_dataset_source_is_part_of_the_engine_identity(self):
+        result = run_backtest(self.spec, self.data, cfg(8))
+        self.assertIn("dataset.py", {name for name, _ in result.engine_source_files})
+        # dataset_core.py is consumed through dataset.py but is deliberately outside the identity (see 11.9)
+        self.assertNotIn("dataset_core.py", {name for name, _ in result.engine_source_files})
+
     def test_no_result_never_returns_edge_metrics_as_a_verdict(self):
         result = run_backtest(self.spec, self.data, cfg(8))
         self.assertNotIn(result.verdict, ("PASS", EXPLORATORY))
@@ -630,7 +706,7 @@ class OfflineBoundaryTest(unittest.TestCase):
         self.assertEqual(imported, {"hashlib", "json", "sys", "bisect", "dataclasses", "decimal", "pathlib", "typing", "backtest"})
         reads = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "read_bytes"]
         self.assertEqual(len(reads), 1)  # only the engine's own SOURCE_FILES are read
-        self.assertEqual(eng.SOURCE_FILES, ("engine.py", "evaluator.py", "dsl.py"))
+        self.assertEqual(eng.SOURCE_FILES, ("engine.py", "evaluator.py", "dsl.py", "dataset.py"))
 
     def test_result_has_no_order_or_authority_surface(self):
         names = {f.name for cls in (eng.BacktestResult, eng.Trade, eng.OpenPosition, eng.RunConfig) for f in dataclasses.fields(cls)}
