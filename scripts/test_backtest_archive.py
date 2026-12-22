@@ -87,7 +87,7 @@ class RoundTripTest(Base):
     def test_archive_module_is_not_part_of_any_source_identity(self):
         names = set(eng.ENGINE_SOURCE_PATHS) | set(eng.STORAGE_SOURCE_PATHS)
         self.assertNotIn("backtest_archive.py", names)
-        self.assertEqual((runstore.FORMAT_VERSION, runstore.SUPPORTED_VERSIONS), (2, (1, 2)))
+        self.assertEqual((runstore.FORMAT_VERSION, runstore.SUPPORTED_VERSIONS), (3, (1, 2, 3)))
 
     def test_three_and_four_file_bundles_round_trip_exactly(self):
         for with_funding, names in ((False, ["candles.csv", "manifest.json", "sources.json"]),
@@ -967,8 +967,8 @@ class BoundaryTest(unittest.TestCase):
                 self.assertIn(module, self.ALLOWED)
 
     def test_run_formats_and_engine_identity_are_unchanged(self):
-        self.assertEqual(runstore.FORMAT_VERSION, 2)
-        self.assertEqual(runstore.SUPPORTED_VERSIONS, (1, 2))
+        self.assertEqual(runstore.FORMAT_VERSION, 3)
+        self.assertEqual(runstore.SUPPORTED_VERSIONS, (1, 2, 3))
         self.assertEqual(eng.ENGINE_SOURCE_PATHS, ("backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py",
                                                     "backtest/evaluator.py", "dataset_core.py"))
         self.assertEqual(eng.STORAGE_SOURCE_PATHS, ("backtest/runstore.py",))

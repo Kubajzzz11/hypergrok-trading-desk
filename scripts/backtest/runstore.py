@@ -5,7 +5,7 @@ network, no child process, no credential or env-var read, no eval or dynamic imp
 object deserialisation (JSON data only). It places no order and a stored run is evidence only: it is not a Risk PASS, not trade
 approval and not proof of profitability or of future performance.
 
-Layout and format (format_version 2; version 1 records are still decoded exactly as written, never rewritten)
+Layout and format (format_version 3 is written by default; version 1 and 2 records are still decoded exactly as written, never rewritten)
     <root>/run-<32 lowercase hex>.json   one canonical JSON file per run, no other file is read
     <root>/.tmp-*                        an unpublished temporary name; never loaded, never deleted
 
@@ -30,6 +30,13 @@ filesystem. Parent directories of the root are not checked for symlinks. The rec
 hashes for the documented manifests only (engine, dataset loader, storage; section 11.11). It is not a source snapshot and does not contain the
 dataset bytes, so a run is not replayable from the record alone. The git commit is recorded as
 unavailable: no child process may be started in Stage 1.
+
+Format 3 (Stage 2 R3, docs/STAGE1_DECISIONS.md section 12) adds one strict `reproducibility` block: the interpreter and
+evaluator Decimal context actually in use, informational OS/architecture, and references to the R2 archive
+(backtest_archive.py, verified by backtest_repro.py): the engine, loader and storage source manifests and the dataset bundle. The writer re-verifies every
+reference against the archive and fails closed otherwise. It is L1 byte-preservation evidence only: replay is "not_attempted",
+nothing is signed or timestamped, and a record is still not a Risk PASS, trade approval or proof of profitability. Versions 1
+and 2 keep their exact key sets, constants and bytes; a pre-v3 reader answers a v3 record with RunUnsupportedError.
 """
 import errno
 import hashlib
@@ -44,8 +51,8 @@ from typing import Callable, Dict, Optional, Tuple
 from backtest import engine as _engine
 from backtest.engine import BacktestResult, OpenPosition, Trade
 
-FORMAT_VERSION = 2  # what save writes
-SUPPORTED_VERSIONS = (1, 2)  # what load decodes. Version 1 is decoded exactly as before and is never rewritten.
+FORMAT_VERSION = 3  # what save writes by default (maintainer-approved Stage 2 R3 decision; v3 needs verified archive evidence)
+SUPPORTED_VERSIONS = (1, 2, 3)  # what load decodes. Versions 1 and 2 are decoded exactly as before and are never rewritten.
 LEGACY_SCHEME = "legacy-v1"
 RECORD_KIND = "hypergrok.backtest.run"
 MAX_RECORD_BYTES = 64 * 1024 * 1024
@@ -92,6 +99,40 @@ STORAGE_LIMITATIONS = (
     "A stored run is evidence about one dataset under stated assumptions. It is not a Risk PASS or trade approval and does not show future profitability.",
 )
 
+# ---- format_version 3 constants (own key sets and statement; v1/v2 constants above are never reused or edited) ----
+REPRODUCIBILITY_SCHEME = "hypergrok.reproducibility.v3"
+REPLAY_NOT_ATTEMPTED = "not_attempted"  # the only replay status a v3 record may carry; R3 implements no replay
+DATASET_ARCHIVE_SCHEME = "hypergrok.archive.dataset.v1"  # frozen for v3: the R2 dataset manifest scheme the entries digest is bound to
+SOURCE_OBJECT_SCHEME = "hypergrok.archive.objects.sha256.v1"  # archive objects named by the SHA-256 of their raw bytes
+SOURCE_EVIDENCE_V3 = {
+    "kind": "l1_archive_references",
+    "preservation_level": "L1",
+    "archive_verified_at_write": True,
+    "complete_source_snapshot": False,
+    "dataset_bytes_in_record": False,
+    "replay_status": REPLAY_NOT_ATTEMPTED,
+    "replayable_from_record_alone": False,
+    "identity_is_not_replayability": True,
+    "hashes_are_not_tamper_proof": True,
+    "authenticity_not_established": True,
+    "signed": False,
+    "external_timestamp": False,
+}
+STORAGE_LIMITATIONS_V3 = (
+    "This record is local-file bookkeeping. It is not tamper-proof and cannot prove trusted first-read provenance: anyone who can write the directory can delete a run or rewrite it with consistent hashes.",
+    "Append-only behaviour is not enforced. Only accidental overwrite is refused, and only inconsistent edits are detected.",
+    "The git commit is unavailable (child processes are prohibited). The source manifests cover only the listed engine, dataset-loader and storage files and are not a complete source snapshot.",
+    "The archive references were re-verified against the local R2 archive when the record was written. SHA-256 consistency is not authenticity: nothing is signed or externally timestamped, and archive availability is not proof that the data is authentic.",
+    "Replay has not been attempted (replay status not_attempted). The record claims no L2 or L3 reproducibility and is not replayable from the record bytes alone; the archive store holds bytes, not a replay result.",
+    "The archive module (backtest_archive.py) that verified the references is not part of any source manifest. The runtime block describes the interpreter that wrote the record; the OS and architecture are informational only.",
+    "A stored run is evidence about one dataset under stated assumptions. It is not a Risk PASS or trade approval and does not show profitability or future performance.",
+)
+_DECIMAL_SIGNALS = ("Clamped", "DivisionByZero", "Inexact", "InvalidOperation", "Overflow", "Rounded", "Subnormal", "Underflow", "FloatOperation")
+_DECIMAL_ROUNDINGS = ("ROUND_CEILING", "ROUND_DOWN", "ROUND_FLOOR", "ROUND_HALF_DOWN", "ROUND_HALF_EVEN", "ROUND_HALF_UP", "ROUND_UP", "ROUND_05UP")
+_DECIMAL_BACKENDS = ("libmpdec", "pydecimal")
+_VERSION_TEXT = re.compile(r"^[0-9A-Za-z.+_-]{1,64}$")
+_INFO_TEXT = re.compile(r"^[ -~]{1,64}$")
+
 
 class RunStoreError(Exception):
     """Base class. Messages are '<where>: <reason>' and never contain an absolute path."""
@@ -114,6 +155,14 @@ class RunUnsupportedError(RunStoreError):
 
 
 @dataclass(frozen=True)
+class Reproducibility:
+    """The v3 `reproducibility` block. Only backtest_repro.build_reproducibility should create one: it collects the runtime
+    and re-verifies every archive reference first. runstore itself cannot read the archive; it validates the block strictly
+    on write and on every read, and never trusts it for more than internal consistency."""
+    block: dict
+
+
+@dataclass(frozen=True)
 class StoredRun:
     run_id: str
     body_sha256: str
@@ -126,6 +175,8 @@ class StoredRun:
     source_scheme: str = LEGACY_SCHEME  # "legacy-v1" (four files, no domain tag) or the v2 engine scheme
     source_components: Tuple[Tuple[str, str], ...] = ()  # (component name, sha256) for v2; empty for legacy-v1
     source_component_files: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = ()  # (component name, recorded entries)
+    reproducibility: Optional[dict] = None  # the validated format_version 3 block; None for versions 1 and 2
+
 
 
 # ---- Canonical JSON -----------------------------------------------------------------
@@ -430,44 +481,154 @@ def _build_identity(result) -> dict:
         "storage": {"scheme": _engine.STORAGE_SCHEME, "files": [list(e) for e in sfiles], "sha256": sdigest}}}
 
 
-def _build_body(result) -> dict:
-    return {
+# ---- format_version 3: reproducibility block ----------------------------------------------
+
+
+def dataset_entries_digest(entries) -> str:
+    """The R2 dataset-archive entries digest (scheme hypergrok.archive.dataset.v1), frozen here for v3 so decoding needs no archive."""
+    parts = [DATASET_ARCHIVE_SCHEME + "\n"] + [f"{len(p)}:{p} {n} {h}\n" for p, n, h in entries]
+    return _sha256_bytes("".join(parts).encode("ascii"))
+
+
+def _exact(value, path, expected):
+    if value != expected or type(value) is not type(expected):
+        raise _bad(path, "unexpected value")
+    return value
+
+
+def _decode_reproducibility(value, result, identity):
+    """Strict, pure validation of the v3 block against the record's own result and identity. Reads no file."""
+    p = "body.reproducibility"
+    _keys(value, p, ("scheme", "runtime", "informational", "source_archive", "dataset_archive", "replay"))
+    if value["scheme"] != REPRODUCIBILITY_SCHEME:
+        raise RunUnsupportedError(f"{p}.scheme: unsupported reproducibility scheme")
+    if result.engine_source_sha256 is None or result.manifest_sha256 is None or identity is None or identity[0] is None or identity[1] is None:
+        raise _bad(p, "a format_version 3 record needs an engine source identity and a dataset bundle")
+    rt = value["runtime"]
+    _keys(rt, f"{p}.runtime", ("python_version", "python_implementation", "decimal_backend", "decimal_context"))
+    version, impl = _str(rt["python_version"], f"{p}.runtime.python_version"), _str(rt["python_implementation"], f"{p}.runtime.python_implementation")
+    if not _VERSION_TEXT.match(version) or not _VERSION_TEXT.match(impl):
+        raise _bad(f"{p}.runtime", "malformed python version or implementation")
+    if rt["decimal_backend"] not in _DECIMAL_BACKENDS:
+        raise _bad(f"{p}.runtime.decimal_backend", "unknown Decimal backend")
+    dc = rt["decimal_context"]
+    cp = f"{p}.runtime.decimal_context"
+    _keys(dc, cp, ("prec", "rounding", "emin", "emax", "capitals", "clamp", "traps"))
+    prec, emin, emax = _int(dc["prec"], f"{cp}.prec"), _int(dc["emin"], f"{cp}.emin"), _int(dc["emax"], f"{cp}.emax")
+    if prec < 1 or emin > 0 or emax < 0:
+        raise _bad(cp, "implausible precision or exponent limits")
+    if dc["rounding"] not in _DECIMAL_ROUNDINGS:
+        raise _bad(f"{cp}.rounding", "unknown rounding mode")
+    for name in ("capitals", "clamp"):
+        if _int(dc[name], f"{cp}.{name}") not in (0, 1):
+            raise _bad(f"{cp}.{name}", "must be 0 or 1")
+    traps = _list(dc["traps"], f"{cp}.traps", _str)
+    if list(traps) != sorted(set(traps)) or not set(traps) <= set(_DECIMAL_SIGNALS):
+        raise _bad(f"{cp}.traps", "must be a sorted list of distinct Decimal signal names")
+    stated = dict(result.runtime)  # the engine's own runtime pairs must agree with the independent block
+    if (stated.get("python_version"), stated.get("python_implementation"), stated.get("decimal_precision"), stated.get("decimal_rounding")) \
+            != (version, impl, str(prec), dc["rounding"]):
+        raise _bad(f"{p}.runtime", "disagrees with result.runtime")
+    info = value["informational"]
+    _keys(info, f"{p}.informational", ("os", "architecture", "informational_only"))
+    for name in ("os", "architecture"):
+        if not _INFO_TEXT.match(_str(info[name], f"{p}.informational.{name}")):
+            raise _bad(f"{p}.informational.{name}", "must be 1 to 64 printable ASCII characters")
+    _exact(info["informational_only"], f"{p}.informational.informational_only", True)
+    sa = value["source_archive"]
+    _keys(sa, f"{p}.source_archive", ("object_scheme", "engine", "dataset_loader", "storage"))
+    _exact(sa["object_scheme"], f"{p}.source_archive.object_scheme", SOURCE_OBJECT_SCHEME)
+    for name, scheme, digest in (("engine", _engine.ENGINE_SCHEME, result.engine_source_sha256), ("dataset_loader", _engine.LOADER_SCHEME, identity[0][1]),
+                                 ("storage", _engine.STORAGE_SCHEME, identity[1][1])):
+        _keys(sa[name], f"{p}.source_archive.{name}", ("scheme", "sha256"))
+        _exact(sa[name]["scheme"], f"{p}.source_archive.{name}.scheme", scheme)
+        if _hash(sa[name]["sha256"], f"{p}.source_archive.{name}.sha256") != digest:
+            raise _bad(f"{p}.source_archive.{name}.sha256", "does not match the record's source manifest digest")
+    da = value["dataset_archive"]
+    dp = f"{p}.dataset_archive"
+    _keys(da, dp, ("scheme", "bundle_manifest_sha256", "with_funding", "entries_digest", "entries"))
+    _exact(da["scheme"], f"{dp}.scheme", DATASET_ARCHIVE_SCHEME)
+    bundle, with_funding = _hash(da["bundle_manifest_sha256"], f"{dp}.bundle_manifest_sha256"), _bool(da["with_funding"], f"{dp}.with_funding")
+    def entry(v, q):
+        if not isinstance(v, list) or len(v) != 3:
+            raise _bad(q, "must be a three-element list")
+        return (_str(v[0], f"{q}[0]"), _int(v[1], f"{q}[1]"), _hash(v[2], f"{q}[2]"))
+
+    entries = _list(da["entries"], f"{dp}.entries", entry)
+    expected_names = ("candles.csv", "manifest.json", "sources.json") + (("funding.csv",) if with_funding else ())
+    if [e[0] for e in entries] != sorted(expected_names, key=lambda n: n.encode("ascii")):
+        raise _bad(f"{dp}.entries", "inventory differs from the expected bundle files")
+    if any(e[1] < 0 for e in entries):
+        raise _bad(f"{dp}.entries", "sizes must be non-negative")
+    if _hash(da["entries_digest"], f"{dp}.entries_digest") != dataset_entries_digest(entries):
+        raise _bad(f"{dp}.entries_digest", "does not match the SHA-256 of entries")
+    checked = entries
+    if bundle != result.manifest_sha256 or dict((n, h) for n, _, h in checked)["manifest.json"] != bundle:
+        raise _bad(f"{dp}.bundle_manifest_sha256", "does not match the result's dataset manifest and the manifest.json entry")
+    if {n: h for n, _, h in checked} != dict(result.dataset_files):
+        raise _bad(f"{dp}.entries", "do not match result.dataset_files")
+    _keys(value["replay"], f"{p}.replay", ("status",))
+    _exact(value["replay"]["status"], f"{p}.replay.status", REPLAY_NOT_ATTEMPTED)
+    return value
+
+
+def source_identity(result) -> dict:
+    """The record's `source_identity` tree for `result` (engine, dataset-loader and storage manifests)."""
+    return _build_identity(result)
+
+
+def _build_body(result, version, reproducibility=None) -> dict:
+    body = {
         "record_kind": RECORD_KIND,
         "result": _encode_result(result),
         "git_commit": dict(GIT_COMMIT),
         "storage_status": dict(STORAGE_RECORD_STATUS),
-        "source_evidence": dict(SOURCE_EVIDENCE_V2),
+        "source_evidence": dict(SOURCE_EVIDENCE_V3 if version == 3 else SOURCE_EVIDENCE_V2),
         "source_identity": _build_identity(result),
-        "storage_limitations": list(STORAGE_LIMITATIONS),
+        "storage_limitations": list(STORAGE_LIMITATIONS_V3 if version == 3 else STORAGE_LIMITATIONS),
     }
+    if version == 3:
+        if not isinstance(reproducibility, Reproducibility):
+            raise RunStoreError("reproducibility: format_version 3 needs archive-verified evidence from backtest_repro; nothing was stored")
+        body["reproducibility"] = json.loads(_canonical_bytes(reproducibility.block))
+    return body
 
 
-def _decode_body(body, version=FORMAT_VERSION):
+def _decode_body(body, version=2):
     legacy = version == 1
     names = ("record_kind", "result", "git_commit", "storage_status", "source_evidence", "storage_limitations")
-    _keys(body, "body", names if legacy else names[:5] + ("source_identity",) + names[5:])
+    if version == 3:
+        _keys(body, "body", names[:5] + ("source_identity", "reproducibility") + names[5:])
+    else:
+        _keys(body, "body", names if legacy else names[:5] + ("source_identity",) + names[5:])
     if body["record_kind"] != RECORD_KIND:
         raise _bad("body.record_kind", "unsupported record kind")
     if body["git_commit"] != GIT_COMMIT:
         raise _bad("body.git_commit", "must record the git commit as unavailable")
     if body["storage_status"] != STORAGE_RECORD_STATUS:
         raise _bad("body.storage_status", "a persisted record must carry the pending_publication status")
-    if body["source_evidence"] != (SOURCE_EVIDENCE_V1 if legacy else SOURCE_EVIDENCE_V2):
-        raise _bad("body.source_evidence", "does not match the source-hash-only evidence statement")
+    expected_evidence = SOURCE_EVIDENCE_V1 if legacy else SOURCE_EVIDENCE_V3 if version == 3 else SOURCE_EVIDENCE_V2
+    if body["source_evidence"] != expected_evidence:
+        raise _bad("body.source_evidence", "does not match the evidence statement of this format version")
     limits = _list(body["storage_limitations"], "body.storage_limitations", _str)
     if not limits:
         raise _bad("body.storage_limitations", "must not be empty")
+    if version == 3 and list(limits) != list(STORAGE_LIMITATIONS_V3):
+        raise _bad("body.storage_limitations", "does not match the format_version 3 limitations")
     result = _decode_result(body["result"], legacy=legacy)
     identity = None if legacy else _decode_identity(body["source_identity"], result)
-    return result, limits, identity
+    repro = _decode_reproducibility(body["reproducibility"], result, identity) if version == 3 else None
+    return result, limits, identity, repro
 
 
-def _encode_record(result) -> Tuple[str, bytes]:
-    body = _build_body(result)
-    _decode_body(json.loads(_canonical_bytes(body).decode("ascii")))  # the same strict validation a reload applies
+def _encode_record(result, version, reproducibility=None) -> Tuple[str, bytes]:
+    if version not in (2, 3):
+        raise RunUnsupportedError("record.format_version: only versions 2 and 3 can be written")
+    body = _build_body(result, version, reproducibility)
+    _decode_body(json.loads(_canonical_bytes(body).decode("ascii")), version)  # the same strict validation a reload applies
     digest = _sha256_bytes(_canonical_bytes(body))
     run_id = "run-" + digest[:32]
-    data = _canonical_bytes({"format_version": FORMAT_VERSION, "run_id": run_id, "body_sha256": digest, "body": body})
+    data = _canonical_bytes({"format_version": version, "run_id": run_id, "body_sha256": digest, "body": body})
     if len(data) > MAX_RECORD_BYTES:
         raise RunIntegrityError(f"record: larger than the {MAX_RECORD_BYTES}-byte limit")
     return run_id, data
@@ -502,14 +663,14 @@ def _decode_record(data: bytes, expected_run_id: Optional[str]) -> StoredRun:
         raise _bad("record.body_sha256", "does not match the SHA-256 of the body")
     if run_id != "run-" + digest[:32]:
         raise _bad("record.run_id", "is not derived from body_sha256")
-    result, limits, identity = _decode_body(envelope["body"], version)
+    result, limits, identity, repro = _decode_body(envelope["body"], version)
     if _canonical_bytes(envelope) != data:
         raise _bad("record", "is not byte-for-byte canonical JSON")
     scheme = LEGACY_SCHEME if identity is None else _engine.ENGINE_SCHEME
     comps = () if identity is None else (("dataset_loader", identity[0]), ("storage", identity[1]))
     present = tuple((n, c) for n, c in comps if c is not None)
     return StoredRun(run_id, digest, version, result, GIT_COMMIT["status"], GIT_COMMIT["reason"], limits, STATUS_UNVERIFIED_BYTES,
-                     scheme, tuple((n, c[1]) for n, c in present), tuple((n, tuple(tuple(e) for e in c[0])) for n, c in present))
+                     scheme, tuple((n, c[1]) for n, c in present), tuple((n, tuple(tuple(e) for e in c[0])) for n, c in present), repro)
 
 
 def _compare_manifest(label, recorded, declared):
@@ -693,13 +854,18 @@ def _discard(dirfd, name):
         pass  # an orphan .tmp-* is harmless: nothing loads it
 
 
-def save_run(root, result) -> str:
+def save_run(root, result, format_version=None, reproducibility=None) -> str:
     """Store one run (see store_run) and return its run id."""
-    return store_run(root, result).run_id
+    return store_run(root, result, format_version, reproducibility).run_id
 
 
-def store_run(root, result) -> StoredRun:
+def store_run(root, result, format_version=None, reproducibility=None) -> StoredRun:
     """Store one run under `root` (an existing directory) and return the verified read-back.
+
+    `format_version` defaults to FORMAT_VERSION (3). Version 3 needs `reproducibility`, built by
+    backtest_repro.build_reproducibility from an archive that was re-verified; without it this raises before anything is
+    written (backtest_repro.store_run is the supported entry point). Version 2 (explicit, no archive evidence) remains
+    available for compatibility; version 1 is read-only.
 
     The returned StoredRun has storage_status "durably_stored" only after publication, the root
     fsync and a successful read-back. Any failure raises, so that status is never produced early.
@@ -707,7 +873,10 @@ def store_run(root, result) -> StoredRun:
     Never overwrites: an existing entry of any kind at the run's name raises RunExistsError and is
     left untouched. Saving the same result twice is therefore a collision, not an update.
     """
-    run_id, data = _encode_record(result)
+    version = FORMAT_VERSION if format_version is None else format_version
+    if type(version) is not int:
+        raise RunUnsupportedError("record.format_version: must be an integer")
+    run_id, data = _encode_record(result, version, reproducibility)
     final = run_id + ".json"
     dirfd = _open_root(root)
     try:

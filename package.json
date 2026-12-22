@@ -79,6 +79,7 @@
     "scripts/backtest/evaluator.py",
     "scripts/backtest/runstore.py",
     "scripts/backtest_archive.py",
+    "scripts/backtest_repro.py",
     "scripts/golden/pout_r1.json",
     "scripts/check.sh",
     "scripts/check_grok_template.py",
