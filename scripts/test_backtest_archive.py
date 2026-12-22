@@ -851,7 +851,7 @@ class ConcurrentQuotaTest(Base):
 @unittest.skipUnless(LINUX, "Linux only")
 class FilesystemTypeTest(Base):
     REFUSED = {"nfs": 0x6969, "smb": 0x517B, "cifs": 0xFF534D42, "smb2": 0xFE534D42, "fuse": 0x65735546, "fuseblk": 0x65735546 + 1,
-               "ceph": 0x00C36400, "unknown": 0x12345678}
+               "ceph": 0x00C36400, "unknown": 0x12345678, "tmpfs": 0x01021994, "overlayfs": 0x794C7630}
 
     def test_network_fuse_and_unknown_filesystems_are_refused_before_anything_is_written(self):
         for name, ftype in self.REFUSED.items():
@@ -866,6 +866,9 @@ class FilesystemTypeTest(Base):
         for ftype in arc._LOCAL_FS:
             with self.subTest(fs=ftype), patch.object(arc, "_filesystem_type", return_value=ftype):
                 arc.put_object(self.root, b"x")
+
+    def test_allowlist_is_only_persistent_local_types(self):
+        self.assertEqual(set(arc._LOCAL_FS), {0xEF53, 0x58465342, 0x9123683E, 0xF2F52010})
 
     def test_an_unreadable_filesystem_type_fails_closed(self):
         with patch("backtest_archive.ctypes.CDLL", side_effect=OSError("no libc")), self.assertRaises(arc.ArchiveUnsupportedError):

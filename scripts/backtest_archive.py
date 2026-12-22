@@ -29,8 +29,10 @@ implemented and fails closed: it cannot yet prove that no manifest or run record
 
 Platform. Linux local filesystems with dir_fd, O_NOFOLLOW and hard links only. Windows and macOS are unsupported
 (not tested) and refused. The store root's filesystem type is read with fstatfs and must be on a short allowlist
-of local filesystems (ext2/3/4, xfs, btrfs, f2fs, tmpfs, overlayfs); anything else, including NFS, SMB/CIFS, FUSE
-and an unreadable type, is refused. Overlayfs is accepted by type only: its upper layer is not inspected.
+of persistent local filesystems (ext2/3/4, xfs, btrfs, f2fs); anything else, including NFS, SMB/CIFS, FUSE,
+an unreadable type, tmpfs (volatile, no reboot durability) and overlayfs (backing storage not proven local; it is
+not inferred), is refused. Durability claims apply only to those four types, and only as far as the OS and
+hardware honour fsync.
 
 Quotas. Every publication (objects and dataset manifests) runs under one exclusive flock on `.archive.lock` in
 the store root. Inside the lock the store is re-scanned and the quota is checked against the fresh totals, so
@@ -99,7 +101,6 @@ _LOCK_NAME = ".archive.lock"
 _LOCK_TIMEOUT = 30.0
 _LOCAL_FS = {  # statfs f_type magic -> name; an allowlist, so unknown and network types fail closed
     0xEF53: "ext2/3/4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0xF2F52010: "f2fs",
-    0x01021994: "tmpfs", 0x794C7630: "overlayfs",
 }
 _DIRFD_OPS = (os.open, os.link, os.unlink, os.mkdir, os.stat)  # captured before any test double
 _NOFOLLOW_OPS = (os.link, os.stat)
