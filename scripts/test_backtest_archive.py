@@ -10,6 +10,7 @@ import hashlib
 import fcntl
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -861,6 +862,65 @@ class FilesystemTypeTest(Base):
                     with self.assertRaises(arc.ArchiveUnsupportedError):
                         call()
                 self.assertEqual(os.listdir(self.root), [])
+
+    def mounted(self, *rel_dirs, ftype=0x6969):
+        """Simulate a disallowed filesystem mounted at the given store-relative directories."""
+        real = arc._filesystem_type
+        bad = {os.path.realpath(os.path.join(self.root, *rel.split("/"))) for rel in rel_dirs}
+
+        def fake(fd):
+            return ftype if os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")) in bad else real(fd)
+        return patch.object(arc, "_filesystem_type", side_effect=fake)
+
+    def snapshot(self):
+        return sorted(os.path.join(d, n) for d, ds, fs in os.walk(self.root) for n in ds + fs)
+
+    def test_disallowed_filesystem_on_a_new_descendant_directory_is_refused_before_any_write(self):
+        puts = lambda: arc.put_object(self.root, b"x")  # noqa: E731
+        datasets = lambda: arc.store_dataset(self.root, self.bundle(False))  # noqa: E731
+        for rel, call in (("objects", puts), ("objects/sha256", puts), ("datasets", datasets)):
+            for name, ftype in self.REFUSED.items():
+                with self.subTest(dir=rel, fs=name), self.mounted(rel, ftype=ftype):
+                    with self.assertRaises(arc.ArchiveUnsupportedError):
+                        call()
+                    # at most the empty, just-created directories exist; no file was written anywhere
+                    self.assertEqual([f for _, _, fs in os.walk(self.root) for f in fs if f != ".archive.lock"], [])
+                    for sub in ("datasets", "objects"):
+                        shutil.rmtree(os.path.join(self.root, sub), ignore_errors=True)
+
+    def test_disallowed_filesystem_on_existing_directories_is_refused_for_every_operation(self):
+        digest = arc.put_object(self.root, b"seed").name
+        archive = arc.store_dataset(self.root, self.bundle(False))
+        bundle = archive.bundle_manifest_sha256
+        seed_calls = [lambda: arc.put_object(self.root, b"seed"), lambda: arc.read_object(self.root, digest),
+                      lambda: arc.check_object(self.root, digest)]
+        dataset_calls = [lambda: arc.verify_dataset(self.root, bundle), lambda: arc.read_dataset_files(self.root, bundle),
+                         lambda: arc.store_dataset(self.root, self.bundle(False))]
+        new_write = [lambda: arc.put_object(self.root, b"another")]  # quota scan walks objects/ and datasets/
+        cases = {"objects": seed_calls + dataset_calls + new_write, "objects/sha256": seed_calls + dataset_calls + new_write,
+                 f"objects/sha256/{digest[:2]}": seed_calls, "datasets": dataset_calls + new_write}
+        for rel, calls in cases.items():
+            for i, call in enumerate(calls):
+                with self.subTest(dir=rel, call=i), self.mounted(rel):
+                    before = self.snapshot()
+                    try:
+                        result = call()
+                    except arc.ArchiveUnsupportedError:
+                        pass
+                    else:  # a report may fold the refusal into a status instead of raising
+                        self.assertNotEqual(getattr(result, "status", None), arc.STATUS_VERIFIED)
+                    # no file is written; an empty shard directory in an allowed parent may have been created first
+                    new = set(self.snapshot()) - set(before)
+                    self.assertEqual([p for p in new if not os.path.isdir(p)], [], (rel, i))
+
+    def test_quota_scan_refuses_a_disallowed_filesystem_on_a_descendant(self):
+        arc.put_object(self.root, b"seed")
+        with self.mounted("datasets"):
+            os.mkdir(os.path.join(self.root, "datasets"))
+            self.addCleanup(os.rmdir, os.path.join(self.root, "datasets"))
+            with self.assertRaises(arc.ArchiveUnsupportedError):
+                arc.put_object(self.root, b"other")
+        self.assertEqual(os.listdir(os.path.join(self.root, "datasets")), [])
 
     def test_allowed_local_types_are_accepted(self):
         for ftype in arc._LOCAL_FS:

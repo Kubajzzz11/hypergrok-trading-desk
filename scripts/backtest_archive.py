@@ -34,6 +34,16 @@ an unreadable type, tmpfs (volatile, no reboot durability) and overlayfs (backin
 not inferred), is refused. Durability claims apply only to those four types, and only as far as the OS and
 hardware honour fsync.
 
+Filesystem-type boundary. The type is read with fstatfs on the root descriptor and again on every directory
+descriptor the store opens (objects/, objects/sha256, shard directories, datasets/, and the directories walked
+in quota scans, publication, reads and verification), existing or newly created, before anything is written
+into or read from it. So a disallowed filesystem mounted over objects/ or datasets/ is refused even if the root is
+allowed. What this proves: at the moment each directory is opened, the descriptor's filesystem type was allowed.
+What it does not prove: it does not detect a mount placed after a descriptor was opened and checked (a descriptor
+keeps referring to the directory it opened), a bind mount of an allowed type, or the real backing device
+of an allowed type. A newly created directory is checked right after creation and before any file is written.
+Real NFS/SMB/FUSE mounts were not tested; refusal is proven by injecting filesystem types per directory.
+
 Quotas. Every publication (objects and dataset manifests) runs under one exclusive flock on `.archive.lock` in
 the store root. Inside the lock the store is re-scanned and the quota is checked against the fresh totals, so
 concurrent writers, threads or processes, with distinct digests cannot jointly exceed the byte or object limits.
@@ -226,13 +236,17 @@ def _filesystem_type(fd):
             raise OSError(ctypes.get_errno(), "fstatfs")
         return int.from_bytes(buf.raw[:ctypes.sizeof(ctypes.c_long)], sys.byteorder) & 0xFFFFFFFF
     except (OSError, AttributeError, ValueError):
-        raise ArchiveUnsupportedError("root: the filesystem type cannot be determined, so the root is refused") from None
+        raise ArchiveUnsupportedError("the filesystem type cannot be determined, so the directory is refused") from None
 
 
-def _require_local_filesystem(fd):
-    ftype = _filesystem_type(fd)
+def _require_local_filesystem(fd, label="root"):
+    """Fail closed unless the directory behind `fd` is on an allowed filesystem (checked per descriptor)."""
+    try:
+        ftype = _filesystem_type(fd)
+    except ArchiveUnsupportedError as exc:
+        raise ArchiveUnsupportedError(f"{label}: {exc}") from None
     if ftype not in _LOCAL_FS:
-        raise ArchiveUnsupportedError(f"root: filesystem type 0x{ftype:x} is not an allowed local filesystem "
+        raise ArchiveUnsupportedError(f"{label}: filesystem type 0x{ftype:x} is not an allowed local filesystem "
                                       "(network, FUSE and unknown filesystems are refused)")
 
 
@@ -287,6 +301,21 @@ def _dir_error(label, exc, parent, name):
 
 
 def _open_dir(parent, name, label, create=False):
+    """Open a store directory no-follow and require its own filesystem type to be allowed, before any use.
+
+    The check runs on every descriptor handed out (existing or newly created), so a disallowed filesystem
+    mounted over objects/, datasets/ or a shard directory is refused even when the root is on an allowed one.
+    """
+    fd = _open_dir_unchecked(parent, name, label, create)
+    try:
+        _require_local_filesystem(fd, label)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_dir_unchecked(parent, name, label, create):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         return os.open(name, flags, dir_fd=parent)
@@ -858,12 +887,12 @@ def store_dataset(root, bundle_dir, limits: Limits = DEFAULT_LIMITS) -> DatasetA
 
     rootfd = _open_root(root)
     try:
-        usage = _Usage(rootfd, limits)
-        puts = tuple(_put_object(rootfd, files[n], usage, _dataset_limit(n, limits)) for n, _, _ in entries)
-        for n, s, h in entries:  # every referenced object must verify before the manifest becomes visible
-            _get_object(rootfd, h, _dataset_limit(n, limits), s)
-        datasets = _open_dir(rootfd, "datasets", "datasets", create=True)
+        datasets = _open_dir(rootfd, "datasets", "datasets", create=True)  # checked before any object is written
         try:
+            usage = _Usage(rootfd, limits)
+            puts = tuple(_put_object(rootfd, files[n], usage, _dataset_limit(n, limits)) for n, _, _ in entries)
+            for n, s, h in entries:  # every referenced object must verify before the manifest becomes visible
+                _get_object(rootfd, h, _dataset_limit(n, limits), s)
             with _store_lock(rootfd):
                 outcome = _publish(datasets, bundle_digest + ".json", data, limits.max_manifest_bytes, usage.reserve)
         finally:
