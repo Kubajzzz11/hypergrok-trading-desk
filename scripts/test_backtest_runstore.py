@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import json
 import os
+import shutil
 import socket
 import stat
 import sys
@@ -22,10 +23,12 @@ from unittest.mock import patch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from backtest import runstore  # noqa: E402
+import backtest_repro as repro  # noqa: E402
 from backtest.engine import RunConfig, run_backtest  # noqa: E402
 from backtest.runstore import (  # noqa: E402
     RunExistsError, RunIntegrityError, RunNotFoundError, RunStoreError, RunUnsupportedError, load_run, save_run)
 from test_backtest_engine import FLAT, TradeMechanicsTest, cfg, close_is, doc, load  # noqa: E402
+from test_backtest_engine import candle  # noqa: E402,F401
 
 
 def trade_result():
@@ -56,7 +59,7 @@ class Base(unittest.TestCase):
         return os.path.join(self.root, name)
 
     def save(self, result=None):
-        return save_run(self.root, result or self.result)
+        return save_run(self.root, result or self.result, format_version=2)
 
     def raw(self, run_id):
         with open(self.path(run_id + ".json"), "rb") as handle:
@@ -74,7 +77,7 @@ class RoundTripTest(Base):
     def test_round_trip_is_exact_including_decimal_text_and_integers(self):
         for result in (trade_result(), open_result(), no_result()):
             root = tempfile.mkdtemp()
-            run_id = save_run(root, result)
+            run_id = save_run(root, result, format_version=2)
             stored = load_run(root, run_id)
             self.assertEqual(stored.result, result)
             self.assertEqual(stored.run_id, run_id)
@@ -122,7 +125,7 @@ class RoundTripTest(Base):
 
     def test_storage_status_is_separate_from_the_engine_g7_status(self):
         original = self.result.g7_status
-        stored = runstore.store_run(self.root, self.result)
+        stored = runstore.store_run(self.root, self.result, format_version=2)
         raw = json.loads(self.raw(stored.run_id))
         self.assertEqual(raw["body"]["result"]["g7_status"], original)  # engine evidence is not rewritten
         self.assertNotIn("durably_stored", original)
@@ -139,11 +142,11 @@ class RoundTripTest(Base):
     def test_no_durable_status_when_publication_fails(self):
         run_id = self.save()
         with self.assertRaises(RunExistsError):
-            runstore.store_run(self.root, self.result)
+            runstore.store_run(self.root, self.result, format_version=2)
         os.unlink(self.path(run_id + ".json"))
         with patch.object(runstore.os, "fsync", side_effect=OSError(errno.EIO, "x")):
             with self.assertRaises(RunStoreError):
-                runstore.store_run(self.root, self.result)
+                runstore.store_run(self.root, self.result, format_version=2)
 
     def test_forged_or_missing_storage_status_is_rejected(self):
         tree = json.loads(self.raw(self.save()))
@@ -162,7 +165,7 @@ class RoundTripTest(Base):
 
     def test_serialization_and_run_id_are_deterministic(self):
         other = tempfile.mkdtemp()
-        a, b = self.save(), save_run(other, self.result)
+        a, b = self.save(), save_run(other, self.result, format_version=2)
         self.assertEqual(a, b)
         with open(os.path.join(other, b + ".json"), "rb") as handle:
             self.assertEqual(handle.read(), self.raw(a))
@@ -170,7 +173,7 @@ class RoundTripTest(Base):
         self.assertEqual(data, json.dumps(json.loads(data), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
         self.assertNotIn(b"\n", data)
         self.assertRegex(a, r"^run-[0-9a-f]{32}$")
-        self.assertNotEqual(a, save_run(other, open_result()))  # a different run has a different identity
+        self.assertNotEqual(a, save_run(other, open_result(), format_version=2))  # a different run has a different identity
         self.assertEqual(a, "run-" + json.loads(data)["body_sha256"][:32])
 
     def test_no_float_appears_in_the_record(self):
@@ -186,7 +189,7 @@ class RoundTripTest(Base):
                     tamper(r, strategy_sha256="0" * 64), tamper(r, config_sha256="0" * 64), tamper(r, engine_source_sha256="0" * 64),
                     tamper(r, engine_source_sha256=None), tamper(r, manifest_sha256="ABC"), tamper(r, verdict=3), "not a result", None):
             with self.assertRaises(RunIntegrityError, msg=repr(bad)[:60]):
-                save_run(self.root, bad)
+                save_run(self.root, bad, format_version=2)
         self.assertEqual(self.listing(), [])
 
 
@@ -202,7 +205,7 @@ class PublicationTest(Base):
         self.assertEqual(self.listing(), [run_id + ".json"])  # no temp name left behind
 
     def final_name(self):
-        return runstore._encode_record(self.result)[0] + ".json"
+        return runstore._encode_record(self.result, 2)[0] + ".json"
 
     def test_preexisting_empty_directory_is_not_replaced(self):
         os.mkdir(self.path(self.final_name()))
@@ -227,7 +230,7 @@ class PublicationTest(Base):
             with open(os.path.join(root, self.final_name()), "wb") as handle:
                 handle.write(content)
             with self.assertRaises(RunExistsError):
-                save_run(root, self.result)
+                save_run(root, self.result, format_version=2)
             with open(os.path.join(root, self.final_name()), "rb") as handle:
                 self.assertEqual(handle.read(), content)
 
@@ -253,19 +256,19 @@ class PublicationTest(Base):
     def test_root_must_be_an_existing_directory_and_is_never_created_or_followed(self):
         missing = self.path("missing")
         with self.assertRaises(RunStoreError):
-            save_run(missing, self.result)
+            save_run(missing, self.result, format_version=2)
         self.assertFalse(os.path.exists(missing))
         link = self.path("link")
         os.mkdir(self.path("real"))
         os.symlink(self.path("real"), link)
         with self.assertRaises(RunStoreError):
-            save_run(link, self.result)
+            save_run(link, self.result, format_version=2)
         self.assertEqual(os.listdir(self.path("real")), [])
         with open(self.path("file"), "w"):
             pass
         for bad in (self.path("file"), "", 5, None, "a\0b"):
             with self.assertRaises(RunStoreError):
-                save_run(bad, self.result)
+                save_run(bad, self.result, format_version=2)
             with self.assertRaises(RunStoreError):
                 load_run(bad, "run-" + "0" * 32)
 
@@ -279,7 +282,7 @@ class PublicationTest(Base):
             def worker():
                 barrier.wait()
                 try:
-                    outcomes.append(("ok", save_run(root, self.result)))
+                    outcomes.append(("ok", save_run(root, self.result, format_version=2)))
                 except RunExistsError:
                     outcomes.append(("exists", None))
                 except BaseException as exc:  # noqa: BLE001 - recorded so the assertion shows it
@@ -302,7 +305,7 @@ class PublicationTest(Base):
 
         def worker(result):
             barrier.wait()
-            ids.append(save_run(self.root, result))
+            ids.append(save_run(self.root, result, format_version=2))
 
         threads = [threading.Thread(target=worker, args=(r,)) for r in results]
         for t in threads:
@@ -335,7 +338,7 @@ class Crash(BaseException):
 
 class InterruptionTest(Base):
     def final_id(self):
-        return runstore._encode_record(self.result)[0]
+        return runstore._encode_record(self.result, 2)[0]
 
     def test_crash_while_writing_the_temp_file_leaves_no_loadable_run(self):
         real_write = os.write
@@ -365,7 +368,7 @@ class InterruptionTest(Base):
             root = tempfile.mkdtemp()
             with patch.object(os, target, side_effect=OSError(errno.EIO, "boom")):
                 with self.assertRaises(RunStoreError):
-                    save_run(root, self.result)
+                    save_run(root, self.result, format_version=2)
             self.assertEqual(os.listdir(root), [], target)
 
     def test_crash_after_publication_before_cleanup_leaves_a_complete_valid_run(self):
@@ -408,7 +411,7 @@ class InterruptionTest(Base):
 
         with patch.object(os, "fsync", dir_fails):
             with self.assertRaises(RunStoreError) as ctx:
-                runstore.store_run(self.root, self.result)  # raises, so no StoredRun can be returned
+                runstore.store_run(self.root, self.result, format_version=2)  # raises, so no StoredRun can be returned
         self.assertEqual(seen, ["file", "dir"])  # the file fsync ran first and succeeded
         self.assertNotIsInstance(ctx.exception, (RunExistsError, RunUnsupportedError, RunIntegrityError))
         message = str(ctx.exception)
@@ -423,7 +426,7 @@ class InterruptionTest(Base):
         self.assertNotEqual(loaded.storage_status, "durably_stored")
         # A retry is a collision, never an overwrite, and never durably_stored.
         with self.assertRaises(RunExistsError):
-            runstore.store_run(self.root, self.result)
+            runstore.store_run(self.root, self.result, format_version=2)
 
     def test_temp_file_fsync_failure_before_publication_publishes_nothing(self):
         """Failure point A: the temp-file fsync itself raises EIO, so nothing is linked and nothing remains."""
@@ -435,7 +438,7 @@ class InterruptionTest(Base):
 
         with patch.object(os, "fsync", file_fails):
             with self.assertRaises(RunStoreError) as ctx:
-                runstore.store_run(self.root, self.result)
+                runstore.store_run(self.root, self.result, format_version=2)
         self.assertEqual(seen, ["file"])  # the directory fsync is never reached
         self.assertNotIn("published, but", str(ctx.exception))
         self.assertEqual(os.listdir(self.root), [])
@@ -600,7 +603,7 @@ class IntegrityTest(Base):
         return str(ctx.exception)
 
     def test_unknown_or_malformed_versions_are_unsupported(self):
-        for version in (0, 3, 99, -1, "1", 1.0, True, None, [1]):
+        for version in (0, 4, 99, -1, "1", 1.0, True, None, [1]):
             tree = copy.deepcopy(self.tree)
             tree["format_version"] = version
             self.expect(tree, RunIntegrityError if isinstance(version, float) else RunUnsupportedError)  # a float never parses
@@ -608,7 +611,7 @@ class IntegrityTest(Base):
         del tree["format_version"]
         self.assertIn("format_version", self.expect(tree))
         tree = copy.deepcopy(self.tree)
-        tree["format_version"] = 3
+        tree["format_version"] = 4
         tree["something"] = "from the future"
         self.expect(tree, RunUnsupportedError)  # a future shape is reported as unsupported, not as a corrupt v1 record
 
@@ -665,7 +668,7 @@ class IntegrityTest(Base):
     def test_save_refuses_a_record_over_the_size_limit_without_writing(self):
         with patch.object(runstore, "MAX_RECORD_BYTES", 1000):
             with self.assertRaises(RunIntegrityError):
-                save_run(self.root, open_result())
+                save_run(self.root, open_result(), format_version=2)
         self.assertEqual(self.listing(), [self.run_id + ".json"])
 
     def test_unsafe_filesystem_entries_are_rejected_on_load(self):
@@ -703,7 +706,7 @@ class IntegrityTest(Base):
     def test_strings_with_control_and_non_ascii_characters_round_trip(self):
         weird = tamper(self.result, reasons=("tab\t newline\n quote\" backslash\\ é 中 \U0001f600 \ud800",), strategy_name="é")
         root = tempfile.mkdtemp()
-        run_id = save_run(root, weird)
+        run_id = save_run(root, weird, format_version=2)
         self.assertEqual(load_run(root, run_id).result.reasons, weird.reasons)
         with open(os.path.join(root, run_id + ".json"), "rb") as handle:
             handle.read().decode("ascii")
@@ -804,7 +807,7 @@ class SourceIdentityV2Test(Base):
         original = Path.read_bytes
         with patch.object(Path, "read_bytes", lambda path: original(path) + (b" " if path.name == "runstore.py" else b"")):
             with tempfile.TemporaryDirectory() as other:
-                second = load_run(other, save_run(other, self.result))
+                second = load_run(other, save_run(other, self.result, format_version=2))
             self.assertTrue(runstore.compare_local_source(first))  # local storage source now differs from the record
         a, b = dict(first.source_components), dict(second.source_components)
         self.assertEqual(a["dataset_loader"], b["dataset_loader"])
@@ -861,10 +864,10 @@ class SourceIdentityV2Test(Base):
 
     def test_a_result_without_engine_identity_must_have_null_components(self):
         failed = tamper(self.result, engine_source_files=(), engine_source_sha256=None)
-        stored = load_run(self.root, save_run(self.root, failed))
+        stored = load_run(self.root, save_run(self.root, failed, format_version=2))
         self.assertEqual(stored.source_components, ())
-        tree = json.loads(runstore._encode_record(failed)[1])
-        donor = json.loads(runstore._encode_record(self.result)[1])
+        tree = json.loads(runstore._encode_record(failed, 2)[1])
+        donor = json.loads(runstore._encode_record(self.result, 2)[1])
         tree["body"]["source_identity"]["components"]["storage"] = donor["body"]["source_identity"]["components"]["storage"]
         with self.assertRaises(RunIntegrityError):
             runstore.decode_record(rehash(tree))
@@ -874,10 +877,10 @@ class SourceIdentityV2Test(Base):
         stale = tamper(self.result, engine_source_files=short,
                        engine_source_sha256=runstore._engine.source_manifest_digest(runstore._engine.ENGINE_SCHEME, short))
         with self.assertRaises(RunStoreError):
-            save_run(self.root, stale)
+            save_run(self.root, stale, format_version=2)
         with patch.object(runstore._engine, "storage_sources", side_effect=OSError("gone")):
             with self.assertRaises(RunStoreError):
-                save_run(self.root, self.result)
+                save_run(self.root, self.result, format_version=2)
         self.assertEqual(self.listing(), [])
 
 
@@ -971,7 +974,7 @@ class SourceIdentityCorrectionsTest(Base):
             with self.subTest(declared):
                 with patch.object(eng, "STORAGE_SOURCE_PATHS", declared):
                     with self.assertRaises((RunStoreError, RunIntegrityError)):
-                        save_run(self.root, self.result)
+                        save_run(self.root, self.result, format_version=2)
                 self.assertEqual(self.listing(), [])
         stored = load_run(self.root, self.save())  # an ordinary valid v2 record still saves, decodes and loads
         self.assertEqual((stored.format_version, stored.result), (2, self.result))
@@ -1041,7 +1044,7 @@ class LegacyV1Test(unittest.TestCase):
             runstore.decode_record(LEGACY_V1_RECORD[:-1] + b" }")
 
     def test_a_record_cannot_be_relabelled_between_v1_and_v2(self):
-        tree = json.loads(runstore._encode_record(trade_result())[1])
+        tree = json.loads(runstore._encode_record(trade_result(), 2)[1])
         tree["format_version"] = 1
         with self.assertRaises(RunIntegrityError):
             runstore.decode_record(rehash(tree))
@@ -1049,6 +1052,536 @@ class LegacyV1Test(unittest.TestCase):
         tree["format_version"] = 2
         with self.assertRaises(RunIntegrityError):
             runstore.decode_record(rehash(tree))
+
+
+# A format_version 2 record written by the code on main before Stage 2 R3 (default writer was v2), verbatim and frozen.
+LEGACY_V2_RUN_ID = 'run-8df0e91755d407057f124d8ed10ca15a'
+LEGACY_V2_RECORD = ('{"body":{"git_commit":{"reason":"child processes are prohibited in Stage 1, so the git commit cannot be read","status":"unavailable"},"record_kind":"hypergrok.backtest.run","result":{"config":[["initial_equity","1"],["taker_fee_bps","0"],["slippage_bps","0"],["score_start_ms","0"],["score_end_ms","0"]],"config_sha256":null,"counters":[],"dataset_files":[["candles.csv","db9bb4fd0d2c6dda7396c0e8020b758b90a0c26773187f6079219a0b74e34139"],["manifest.json","6c0713df65eab272600fd93de4e3594b316a452809c55bc03ee1082a06aab894"],["sources.json","bab13673755c361c48272b1213cb5e2833364e76e083af2041dce886f92bde08"]],"decisions":0,"engine_source_files":[["backtest/__init__.py","42525b528a9f019d0b3a07911495de26dfebe63aef017b28a37ba7ec253bcc87"],["backtest/dataset.py","0e4ea2804ef3d87a9c82ec1968c1e8c99b541870847c9df55ff55af685eb6ed2"],["backtest/dsl.py","0a041caa2e12ee3d222e9ed47cd862679eb2d64ad399da2e0c2300029e5824b9"],["backtest/engine.py","ba8e535466bf70d01fceefb61a53b3357c1614a89a463dd30b5d8a738c92ce55"],["backtest/evaluator.py","e6aec2c4e2f765bfbe494489ceebddf25f354f47c23a9cf8d8e0dabca2b8c457"],["dataset_core.py","87feb978f5f89efa548e3b8144da8a5ef81d78dccb36b9270c5f3c9beb7aa958"]],"engine_source_sha256":"0f9688ff7026c7d4e63cd5d0e71c40b506f5224282357b25d4df94d8caff50b5","engine_version":"stage1-source-identity-v2","equity_curve":[],"g7_status":"run evidence returned in memory only; durable run-directory storage and the engine git commit are a follow-up requirement","limitations":["Funding cash flow not modelled; funding_rate is a signal input only (docs/STAGE1_DECISIONS.md 3.1).","Fee schedule and slippage are the explicit inputs given; neither is verified against any exchange.","OHLC ambiguity: when one bar touches both stop and target the stop is assumed first. Stop and target fills have no known time inside their bar.","Candles do not reconstruct spreads, liquidity, queue position, partial fills or latency. Fills are not claimed to be realistic.","No exchange liquidation, margin or leverage is modelled. Entries that cannot be funded from realised equity are rejected.","No lot-size or tick rounding. Decimal arithmetic uses the evaluator\'s 50-digit context.","Max drawdown is sampled at simulated bar closes on marked equity; intrabar drawdown is not seen.","A position open at the end of the scoring interval is marked at the last simulated close, not closed, and is excluded from completed-trade statistics.","The whole scoring interval is a single fold. No holdout or out-of-sample split exists, so the 100-trade threshold is not evaluated and the highest verdict is EXPLORATORY.","Hashes show internal consistency only. G-7 is not fully satisfied: results are not durably stored and no git commit is recorded (follow-up requirement).","A backtest describes this data under these assumptions. It does not show future profitability."],"manifest_sha256":"6c0713df65eab272600fd93de4e3594b316a452809c55bc03ee1082a06aab894","metrics":[],"open_position":null,"reasons":["score_start_ms must be less than score_end_ms"],"runtime":[["python_version","3.14.4"],["python_implementation","cpython"],["decimal_precision","50"],["decimal_rounding","ROUND_HALF_EVEN"]],"simulated_bars":0,"strategy_content":"{\\"bar_lookback\\":0,\\"definitions\\":[],\\"dsl_version\\":1,\\"entry_long\\":{\\"op\\":\\"eq\\",\\"operands\\":[{\\"op\\":\\"bar\\",\\"operands\\":[],\\"params\\":[[\\"field\\",\\"close\\"],[\\"offset\\",0]]},{\\"op\\":\\"const\\",\\"operands\\":[],\\"params\\":[[\\"value\\",{\\"decimal\\":\\"110\\"}]]}],\\"params\\":[]},\\"entry_short\\":null,\\"exit\\":null,\\"funding_lookback\\":0,\\"name\\":\\"fixture\\",\\"node_count\\":3,\\"sizing\\":{\\"mode\\":\\"fixed_notional\\",\\"value\\":{\\"decimal\\":\\"1000\\"}},\\"stop\\":{\\"kind\\":\\"percent\\",\\"value\\":{\\"decimal\\":\\"5\\"},\\"window\\":null},\\"take_profit\\":null}","strategy_name":"fixture","strategy_sha256":"d4ecbd6439c15d359fe1692f479a0a695723213d5e3967d5aabb4f274afcdeeb","trades":[],"verdict":"NO RESULT / INSUFFICIENT DATA"},"source_evidence":{"complete_source_snapshot":false,"dataset_bytes_stored":false,"hashes_are_not_tamper_proof":true,"identity_is_not_replayability":true,"kind":"source_hashes_only","replayable_from_record_alone":false},"source_identity":{"components":{"dataset_loader":{"files":[["backtest/dataset.py","0e4ea2804ef3d87a9c82ec1968c1e8c99b541870847c9df55ff55af685eb6ed2"],["dataset_core.py","87feb978f5f89efa548e3b8144da8a5ef81d78dccb36b9270c5f3c9beb7aa958"]],"scheme":"hypergrok.dataset-loader.v1","sha256":"09a16ea9dacb01fa877764a45c8bee987ef43e9163b1c8e13f6aa84a44dbe7a7"},"storage":{"files":[["backtest/runstore.py","9b65553515eadbf229ae92cfa48e4c9d88ee1b1c4017368ea69ab476af8b3ae4"]],"scheme":"hypergrok.storage-source.v1","sha256":"8b3b38d070bb9d0c5f06affef5fbb86b2038b2bcab9c4a0de69d0bab159bc7c8"}},"scheme":"hypergrok.engine-source.v2"},"storage_limitations":["This record is local-file bookkeeping. It is not tamper-proof and cannot prove trusted first-read provenance: anyone who can write the directory can delete a run or rewrite it with consistent hashes.","Append-only behaviour is not enforced. Only accidental overwrite is refused, and only inconsistent edits are detected.","The git commit is unavailable (child processes are prohibited in Stage 1). The engine source hash covers only the listed engine files and is not a complete source snapshot.","The dataset bytes and the engine source are not stored. Replay needs the dataset bundle matching the stored hashes and the engine source matching the stored hash.","A stored run is evidence about one dataset under stated assumptions. It is not a Risk PASS or trade approval and does not show future profitability."],"storage_status":{"meaning":"written before atomic publication; this record cannot attest its own publication or durability","status":"pending_publication"}},"body_sha256":"8df0e91755d407057f124d8ed10ca15a9bcc4fb441d4499887ab34d2b6f31e0f","format_version":2,"run_id":"run-8df0e91755d407057f124d8ed10ca15a"}').encode("ascii")
+
+
+class LegacyV2FixtureTest(unittest.TestCase):
+    def test_the_committed_v2_record_decodes_to_exactly_the_same_values_and_bytes(self):
+        stored = runstore.decode_record(LEGACY_V2_RECORD, LEGACY_V2_RUN_ID)
+        self.assertEqual((stored.format_version, stored.run_id, stored.source_scheme), (2, LEGACY_V2_RUN_ID, "hypergrok.engine-source.v2"))
+        self.assertEqual(stored.body_sha256, json.loads(LEGACY_V2_RECORD)["body_sha256"])
+        self.assertEqual(stored.body_sha256[:32], LEGACY_V2_RUN_ID[4:])
+        self.assertEqual(runstore._canonical_bytes(json.loads(LEGACY_V2_RECORD)), LEGACY_V2_RECORD)
+        self.assertIsNone(stored.reproducibility)
+        self.assertEqual(stored.storage_limitations, tuple(runstore.STORAGE_LIMITATIONS))
+        self.assertEqual(json.loads(LEGACY_V2_RECORD)["body"]["source_evidence"], runstore.SOURCE_EVIDENCE_V2)
+        self.assertNotIn(b"reproducibility", LEGACY_V2_RECORD)
+
+    def test_v2_strict_key_sets_are_unchanged_and_a_reproducibility_key_is_refused(self):
+        tree = json.loads(LEGACY_V2_RECORD)
+        tree["body"]["reproducibility"] = {"scheme": runstore.REPRODUCIBILITY_SCHEME}
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+        for key in list(json.loads(LEGACY_V2_RECORD)["body"]):
+            tree = json.loads(LEGACY_V2_RECORD)
+            del tree["body"][key]
+            with self.assertRaises(RunIntegrityError, msg=key):
+                runstore.decode_record(rehash(tree))
+        tree = json.loads(LEGACY_V2_RECORD)
+        tree["body"]["extra"] = 1
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+        tree = json.loads(LEGACY_V2_RECORD)
+        tree["body"]["source_evidence"] = dict(runstore.SOURCE_EVIDENCE_V3)
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+
+    def test_default_writer_switch_changes_neither_v1_nor_v2_bytes(self):
+        self.assertEqual(runstore.FORMAT_VERSION, 3)
+        stored = runstore.decode_record(LEGACY_V2_RECORD)
+        again = runstore._encode_record(no_result(), 2)  # the explicit v2 writer is unchanged except for the host runtime values
+        self.assertEqual(json.loads(again[1])["body"]["source_evidence"], json.loads(LEGACY_V2_RECORD)["body"]["source_evidence"])
+        self.assertEqual(sorted(json.loads(again[1])["body"]), sorted(json.loads(LEGACY_V2_RECORD)["body"]))
+        self.assertEqual(runstore.decode_record(LEGACY_V2_RECORD), stored)
+        self.assertEqual(runstore.decode_record(LEGACY_V1_RECORD, LEGACY_V1_RUN_ID).format_version, 1)
+
+
+def _archive_module():
+    import backtest_archive
+    return backtest_archive
+
+
+class V3Base(unittest.TestCase):
+    """A real R2 archive (sources and one dataset bundle) next to a run store, all in temporary directories."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.arc = _archive_module()
+        self.root = os.path.join(self.tmp.name, "runs")
+        self.store = os.path.join(self.tmp.name, "store")
+        os.mkdir(self.root)
+        os.mkdir(self.store)
+        rows = TradeMechanicsTest().long_rows((111, 125, 110, 120))
+        self.bundle = os.path.join(self.tmp.name, "bundle")
+        os.mkdir(self.bundle)
+        from test_research_dataset import FixtureReader, META, parameters, write_bundle
+        from test_backtest_engine import candle
+        from backtest.dataset import load_dataset
+        write_bundle(self.bundle, parameters(len(rows)), FixtureReader(META, [candle(i, *r) for i, r in enumerate(rows)]))
+        self.result = run_backtest(doc(entry_long=close_is(110), stop={"percent": "5"}, take_profit={"percent": "10"}),
+                                   load_dataset(self.bundle), cfg(len(rows)))
+        self.sources = self.arc.store_sources(self.store)
+        self.dataset = self.arc.store_dataset(self.store, self.bundle)
+
+    def save(self, result=None):
+        return repro.store_run(self.root, result or self.result, self.store)
+
+    def tree(self):
+        return json.loads(runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store))[1])
+
+    def refused(self, mutate, error=RunIntegrityError):
+        tree = self.tree()
+        mutate(tree["body"])
+        with self.assertRaises(error):
+            runstore.decode_record(rehash(tree))
+
+    def nothing_written(self):
+        self.assertEqual(os.listdir(self.root), [])
+
+
+class V3WriterTest(V3Base):
+    def test_default_writer_is_v3_and_round_trips_with_verified_archive_references(self):
+        stored = repro.store_run(self.root, self.result, self.store)
+        self.assertEqual((stored.format_version, stored.storage_status), (3, runstore.STATUS_DURABLY_STORED))
+        loaded = load_run(self.root, stored.run_id)
+        self.assertEqual(loaded.result, self.result)
+        block = loaded.reproducibility
+        self.assertEqual(block["replay"], {"status": "not_attempted"})
+        self.assertEqual(block["dataset_archive"]["bundle_manifest_sha256"], self.dataset.bundle_manifest_sha256)
+        self.assertEqual(block["dataset_archive"]["entries"], [list(e) for e in self.dataset.entries])
+        self.assertEqual(block["dataset_archive"]["entries_digest"], self.arc.entries_digest(self.dataset.entries))
+        self.assertEqual(block["source_archive"]["engine"]["sha256"], self.sources.engine_digest)
+        self.assertEqual(block["source_archive"]["dataset_loader"]["sha256"], self.sources.loader_digest)
+        self.assertEqual(block["source_archive"]["storage"]["sha256"], self.sources.storage_digest)
+        self.assertEqual(loaded.source_scheme, "hypergrok.engine-source.v2")
+        self.assertEqual(loaded.storage_limitations, runstore.STORAGE_LIMITATIONS_V3)
+        self.assertEqual(runstore.compare_local_source(loaded), ())
+
+    def test_v3_evidence_statement_keeps_the_truthful_limits(self):
+        e = runstore.SOURCE_EVIDENCE_V3
+        self.assertEqual((e["replay_status"], e["replayable_from_record_alone"], e["signed"], e["external_timestamp"]), ("not_attempted", False, False, False))
+        self.assertTrue(e["hashes_are_not_tamper_proof"] and e["authenticity_not_established"] and e["identity_is_not_replayability"])
+        text = " ".join(runstore.STORAGE_LIMITATIONS_V3)
+        for phrase in ("not authenticity", "not_attempted", "Risk PASS", "not tamper-proof"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("L2", json.dumps(runstore.SOURCE_EVIDENCE_V3))
+
+    def test_the_run_store_cannot_be_the_only_witness_so_no_archive_root_fails_closed(self):
+        with self.assertRaises(RunStoreError):
+            runstore.store_run(self.root, self.result)  # the default writer is v3 and needs verified evidence
+        with self.assertRaises(RunStoreError):
+            runstore.save_run(self.root, self.result, 3, runstore.Reproducibility({"scheme": "forged"}))
+        with self.assertRaises(RunStoreError):
+            runstore.save_run(self.root, self.result, 3, {"scheme": runstore.REPRODUCIBILITY_SCHEME})  # not a Reproducibility
+        with self.assertRaises(RunStoreError):
+            repro.store_run(self.root, self.result, None)
+        self.nothing_written()
+
+    def test_explicit_v2_needs_no_archive_and_remains_available(self):
+        stored = runstore.store_run(self.root, self.result, format_version=2)
+        self.assertEqual((stored.format_version, stored.reproducibility), (2, None))
+
+    def test_unsupported_writer_versions_are_refused(self):
+        evidence = repro.build_reproducibility(self.result, self.store)
+        for version in (0, 1, 4, True, "3"):
+            with self.assertRaises(RunUnsupportedError, msg=version):
+                runstore.store_run(self.root, self.result, version, evidence)
+        self.nothing_written()
+
+    def test_missing_corrupt_or_wrong_archive_evidence_fails_closed_and_writes_nothing(self):
+        arc = self.arc
+        # a missing source object
+        engine_digest = dict(self.sources.engine)["backtest/engine.py"]
+        path = os.path.join(self.store, "objects", "sha256", engine_digest[:2], engine_digest)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        os.unlink(path)
+        with self.assertRaises(RunStoreError) as ctx:
+            self.save()
+        self.assertIn("missing", str(ctx.exception))
+        self.nothing_written()
+        # a corrupt source object
+        with open(path, "wb") as handle:
+            handle.write(data + b"x")
+        with self.assertRaises(RunStoreError) as ctx:
+            self.save()
+        self.assertIn("corrupt", str(ctx.exception))
+        self.nothing_written()
+        with open(path, "wb") as handle:
+            handle.write(data)
+        self.assertTrue(self.save().run_id)
+
+    def test_absent_dataset_or_wrong_bundle_or_wrong_source_closure_fails_closed(self):
+        empty = os.path.join(self.tmp.name, "empty")
+        os.mkdir(empty)
+        with self.assertRaises(RunStoreError):  # nothing preserved at all
+            repro.store_run(self.root, self.result, empty)
+        other = os.path.join(self.tmp.name, "other")  # sources preserved, bundle not
+        os.mkdir(other)
+        self.arc.store_sources(other)
+        with self.assertRaises(RunStoreError):
+            repro.store_run(self.root, self.result, other)
+        wrong_bundle = dataclasses.replace(self.result, manifest_sha256="1" * 64)  # a bundle that is not the archived one
+        with self.assertRaises(RunStoreError):
+            self.save(wrong_bundle)
+        third = os.path.join(self.tmp.name, "third")  # dataset preserved, but sources of a different (modified) closure
+        os.mkdir(third)
+        copy = os.path.join(self.tmp.name, "scripts_copy")
+        shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("__pycache__", "golden"))
+        with open(os.path.join(copy, "backtest", "runstore.py"), "ab") as handle:
+            handle.write(b"\n# modified\n")
+        self.arc.store_sources(third, copy)
+        self.arc.store_dataset(third, self.bundle)
+        with self.assertRaises(RunStoreError):
+            repro.store_run(self.root, self.result, third)
+        self.nothing_written()
+
+    def test_a_result_without_dataset_or_engine_identity_cannot_be_v3(self):
+        for changes in ({"manifest_sha256": None}, {"engine_source_sha256": None, "engine_source_files": ()}):
+            with self.assertRaises((RunStoreError, RunIntegrityError)):
+                self.save(dataclasses.replace(self.result, **changes))
+        self.nothing_written()
+
+    def test_a_result_from_another_interpreter_or_decimal_context_is_refused(self):
+        for index, value in ((0, "2.7.18"), (1, "pypy"), (2, "28"), (3, "ROUND_UP")):
+            runtime = [list(p) for p in self.result.runtime]
+            runtime[index][1] = value
+            with self.assertRaises(RunStoreError, msg=value):
+                self.save(dataclasses.replace(self.result, runtime=tuple(tuple(p) for p in runtime)))
+        self.nothing_written()
+
+    def test_runtime_block_matches_the_actual_interpreter_and_evaluator_context(self):
+        import decimal
+        from backtest.evaluator import DECIMAL_CONTEXT
+        block = json.loads(runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store))[1])["body"]["reproducibility"]
+        rt = block["runtime"]
+        self.assertTrue(rt["python_version"].startswith("%d.%d" % sys.version_info[:2]))
+        self.assertEqual(rt["python_implementation"], sys.implementation.name)
+        c = rt["decimal_context"]
+        self.assertEqual((c["prec"], c["rounding"], c["emin"], c["emax"], c["capitals"], c["clamp"]),
+                         (DECIMAL_CONTEXT.prec, DECIMAL_CONTEXT.rounding, DECIMAL_CONTEXT.Emin, DECIMAL_CONTEXT.Emax, DECIMAL_CONTEXT.capitals, DECIMAL_CONTEXT.clamp))
+        self.assertEqual(c["traps"], sorted(s.__name__ for s in (decimal.InvalidOperation, decimal.DivisionByZero, decimal.Overflow)))
+        c_backend = "_decimal" in sys.modules and decimal.Decimal.__module__ == "decimal" and type(decimal.Decimal(1)).__name__ == "Decimal"
+        self.assertEqual(rt["decimal_backend"], "libmpdec" if c_backend and getattr(sys.modules["_decimal"], "Decimal", None) is decimal.Decimal else "pydecimal")
+        self.assertEqual(block["informational"]["informational_only"], True)
+        self.assertEqual(block["informational"]["architecture"], os.uname().machine)
+        self.assertEqual((rt["python_version"], rt["python_implementation"], str(c["prec"]), c["rounding"]),
+                         tuple(v for _, v in self.result.runtime))
+
+    def test_forged_reproducibility_cannot_create_an_archive_verified_record_without_an_archive(self):
+        """The audit forgery: a block whose digests match the record's own result, built with no archive root at all."""
+        genuine = repro.build_reproducibility(self.result, self.store).block
+        forged_block = json.loads(json.dumps(genuine))
+        with self.assertRaises(RunStoreError):
+            runstore.Reproducibility(forged_block)  # public construction is refused
+        with self.assertRaises(RunStoreError):
+            runstore.Reproducibility(forged_block, object())  # a guessed token is refused
+        class Duck:  # same shape, never issued
+            block = forged_block
+        class Sub(runstore.Reproducibility):
+            def __init__(self):
+                object.__setattr__(self, "block", forged_block)
+        for forged in (Duck(), forged_block, Sub()):
+            with self.assertRaises(RunStoreError):
+                runstore.save_run(self.root, self.result, 3, forged)
+        shell = object.__new__(runstore.Reproducibility)  # bypass __init__: still nothing to set
+        with self.assertRaises(AttributeError):
+            shell.block = forged_block
+        with self.assertRaises(AttributeError):
+            repro.build_reproducibility(self.result, self.store).block = forged_block
+        self.nothing_written()
+        # An archive that does not verify yields no issued object either, so the supported path stays closed.
+        with self.assertRaises(RunStoreError):
+            repro.build_reproducibility(self.result, os.path.join(self.tmp.name, "no-such-archive"))
+        self.nothing_written()
+
+    def test_decimal_context_mutated_between_run_and_store_is_refused(self):
+        from backtest.evaluator import DECIMAL_CONTEXT
+        import decimal
+        for attr, value in (("Emax", DECIMAL_CONTEXT.Emax - 1), ("Emin", DECIMAL_CONTEXT.Emin + 1), ("capitals", 0), ("clamp", 1)):
+            original = getattr(DECIMAL_CONTEXT, attr)
+            setattr(DECIMAL_CONTEXT, attr, value)  # precision and rounding, the only bound pairs, stay equal
+            try:
+                with self.assertRaises(RunStoreError):
+                    self.save()
+            finally:
+                setattr(DECIMAL_CONTEXT, attr, original)
+        DECIMAL_CONTEXT.traps[decimal.Inexact] = True
+        try:
+            with self.assertRaises(RunStoreError):
+                self.save()
+        finally:
+            DECIMAL_CONTEXT.traps[decimal.Inexact] = False
+        self.nothing_written()
+        self.save()  # restored context writes normally
+
+    def test_only_four_runtime_pairs_are_bound_to_the_run_and_the_rest_is_labelled_observed_at_write(self):
+        self.assertEqual([k for k, _ in self.result.runtime], ["python_version", "python_implementation", "decimal_precision", "decimal_rounding"])
+        rt = self.tree()["body"]["reproducibility"]["runtime"]
+        self.assertEqual(rt["observed_at_write_only"], ["decimal_backend", "decimal_context.emin", "decimal_context.emax",
+                                                        "decimal_context.capitals", "decimal_context.clamp", "decimal_context.traps"])
+        self.assertIn("observed when the record was written", " ".join(runstore.STORAGE_LIMITATIONS_V3))
+        self.refused(lambda b: b["reproducibility"]["runtime"].pop("observed_at_write_only"))
+        self.refused(lambda b: b["reproducibility"]["runtime"].__setitem__("observed_at_write_only", []))
+        # A result handed to a writer whose full context differs: the four bound pairs match, so the record is written but
+        # states the other fields as observed at write, never as the run's own.
+        loaded = load_run(self.root, self.save().run_id)
+        self.assertEqual(loaded.reproducibility["runtime"]["observed_at_write_only"][0], "decimal_backend")
+
+    def test_result_handed_to_a_writer_with_a_different_backend_and_context_is_labelled_observed_at_write_only(self):
+        """Simulates another writer process: same four bound pairs, different backend and unbound Decimal fields.
+
+        The writer cannot detect this (the result carries only four runtime pairs), so the record is written. The test
+        shows the stored values are the writer's, differ from the computing process's, and are all labelled as such."""
+        import copy
+        real = repro.collect_runtime_evidence()
+        other = copy.deepcopy(real)
+        other["decimal_backend"] = "pydecimal" if real["decimal_backend"] == "libmpdec" else "libmpdec"
+        ctx = other["decimal_context"]
+        ctx.update(emin=ctx["emin"] + 7, emax=ctx["emax"] - 7, capitals=1 - ctx["capitals"], clamp=1 - ctx["clamp"],
+                   traps=sorted(set(ctx["traps"]) | {"Inexact"}))
+        # The four result-bound pairs are unchanged, so the writer has nothing to refuse on.
+        self.assertEqual((ctx["prec"], ctx["rounding"]), (real["decimal_context"]["prec"], real["decimal_context"]["rounding"]))
+        self.assertEqual(dict(self.result.runtime)["decimal_precision"], str(ctx["prec"]))
+        self.assertEqual(dict(self.result.runtime)["decimal_rounding"], ctx["rounding"])
+        self.assertNotEqual(other["decimal_backend"], real["decimal_backend"])
+        self.assertNotEqual(ctx, real["decimal_context"])
+        # The other process would have imported backtest_repro with its own context, so its import snapshot matches it.
+        with patch.object(repro, "collect_runtime_evidence", return_value=other), \
+                patch.object(repro, "_IMPORT_DECIMAL_CONTEXT", ctx):
+            stored = self.save()
+        loaded = load_run(self.root, stored.run_id)
+        rt = loaded.reproducibility["runtime"]
+        # Exact stored values are the writer's, not the computing process's.
+        self.assertEqual(rt["decimal_backend"], other["decimal_backend"])
+        self.assertEqual(rt["decimal_context"], ctx)
+        self.assertNotEqual(rt["decimal_backend"], real["decimal_backend"])
+        self.assertNotEqual(rt["decimal_context"], real["decimal_context"])
+        # Bound pairs still come from the result and agree with the record.
+        self.assertEqual((rt["python_version"], rt["python_implementation"]), (dict(self.result.runtime)["python_version"], dict(self.result.runtime)["python_implementation"]))
+        # Every unbound field is named in the marker list, and the limitation text says so.
+        self.assertEqual(rt["observed_at_write_only"], ["decimal_backend", "decimal_context.emin", "decimal_context.emax",
+                                                        "decimal_context.capitals", "decimal_context.clamp", "decimal_context.traps"])
+        self.assertEqual(set(rt["decimal_context"]) - {"prec", "rounding"}, {"emin", "emax", "capitals", "clamp", "traps"})
+        self.assertIn("The Decimal backend, Emin, Emax, capitals, clamp and traps were observed when the record was written, "
+                      "may not be those of the process that computed the result, and are listed in runtime.observed_at_write_only",
+                      " ".join(loaded.storage_limitations))
+        # The marker cannot be dropped or emptied to imply the values describe the run.
+        self.refused(lambda b: b["reproducibility"]["runtime"].pop("observed_at_write_only"))
+
+    def test_collection_does_not_live_in_the_engine_and_the_engine_identity_is_unchanged(self):
+        import backtest.engine as engine
+        text = Path(HERE, "backtest", "engine.py").read_text()
+        for needle in ("decimal_backend", "reproducibility", "uname", "architecture"):
+            self.assertNotIn(needle, text)
+        self.assertEqual(engine.ENGINE_VERSION, "stage1-source-identity-v2")
+        self.assertEqual(engine.STORAGE_SOURCE_PATHS, ("backtest/runstore.py",))
+        self.assertEqual(self.result.runtime, engine._runtime())
+
+    def test_failed_publication_never_yields_a_durable_status(self):
+        with patch.object(os, "link", side_effect=OSError(errno.EPERM, "no hard links")):
+            with self.assertRaises(RunUnsupportedError):
+                self.save()
+        self.nothing_written()
+        first = self.save()
+        with self.assertRaises(RunExistsError):
+            self.save()
+        self.assertEqual(load_run(self.root, first.run_id).run_id, first.run_id)
+
+
+class V3DecoderTest(V3Base):
+    def test_every_v3_object_rejects_a_missing_or_extra_field(self):
+        base = self.tree()["body"]["reproducibility"]
+        paths = [(), ("runtime",), ("runtime", "decimal_context"), ("informational",), ("source_archive",), ("source_archive", "engine"),
+                 ("source_archive", "dataset_loader"), ("source_archive", "storage"), ("dataset_archive",), ("replay",)]
+        for path in paths:
+            node = base
+            for key in path:
+                node = node[key]
+            for key in list(node):
+                self.refused(lambda b, path=path, key=key: self._walk(b["reproducibility"], path).pop(key))
+            self.refused(lambda b, path=path: self._walk(b["reproducibility"], path).__setitem__("unknown", 1))
+        self.refused(lambda b: b.pop("reproducibility"))
+        self.refused(lambda b: b.__setitem__("unknown", 1))
+
+    @staticmethod
+    def _walk(node, path):
+        for key in path:
+            node = node[key]
+        return node
+
+    def test_malformed_hashes_runtime_fields_and_mismatches_are_refused(self):
+        def edit(path, value):
+            def go(b):
+                node = self._walk(b["reproducibility"], path[:-1])
+                node[path[-1]] = value
+            return go
+        bad = [
+            (("source_archive", "engine", "sha256"), "ABC"), (("source_archive", "engine", "sha256"), "0" * 64),
+            (("source_archive", "storage", "sha256"), "0" * 64), (("source_archive", "dataset_loader", "sha256"), 5),
+            (("source_archive", "engine", "scheme"), "hypergrok.engine-source.v1"), (("source_archive", "object_scheme"), "other"),
+            (("dataset_archive", "bundle_manifest_sha256"), "0" * 64), (("dataset_archive", "bundle_manifest_sha256"), "xyz"),
+            (("dataset_archive", "entries_digest"), "0" * 64), (("dataset_archive", "with_funding"), True), (("dataset_archive", "with_funding"), 1),
+            (("dataset_archive", "scheme"), "hypergrok.archive.dataset.v2"), (("dataset_archive", "entries"), []),
+            (("runtime", "python_version"), "3.0.0"), (("runtime", "python_version"), ""), (("runtime", "python_version"), 3),
+            (("runtime", "python_implementation"), "pypy"), (("runtime", "decimal_backend"), "gmp"),
+            (("runtime", "decimal_context", "prec"), 28), (("runtime", "decimal_context", "prec"), "50"), (("runtime", "decimal_context", "prec"), 0),
+            (("runtime", "decimal_context", "prec"), True), (("runtime", "decimal_context", "rounding"), "ROUND_UP"),
+            (("runtime", "decimal_context", "rounding"), "NOPE"), (("runtime", "decimal_context", "emin"), 5), (("runtime", "decimal_context", "emax"), -1),
+            (("runtime", "decimal_context", "capitals"), 2), (("runtime", "decimal_context", "clamp"), -1),
+            (("runtime", "decimal_context", "traps"), ["Overflow", "Overflow"]), (("runtime", "decimal_context", "traps"), ["Overflow", "DivisionByZero"]),
+            (("runtime", "decimal_context", "traps"), ["Nope"]), (("runtime", "decimal_context", "traps"), "Overflow"),
+            (("informational", "os"), ""), (("informational", "os"), "x" * 65), (("informational", "architecture"), "é"), (("informational", "informational_only"), False),
+            (("replay", "status"), "replayed"), (("replay", "status"), "attempted"), (("replay", "status"), None), (("scheme",), "hypergrok.reproducibility.v4"),
+        ]
+        for path, value in bad:
+            with self.subTest(path=path, value=value):
+                error = RunUnsupportedError if path == ("scheme",) else RunIntegrityError
+                self.refused(edit(path, value), error)
+
+    def test_entries_must_match_digest_inventory_and_result_files(self):
+        def entries(b):
+            return b["reproducibility"]["dataset_archive"]["entries"]
+        self.refused(lambda b: entries(b)[0].__setitem__(2, "0" * 64))
+        self.refused(lambda b: entries(b)[0].__setitem__(1, entries(b)[0][1] + 1))  # size changes the entries digest
+        self.refused(lambda b: entries(b).reverse())
+        self.refused(lambda b: entries(b).pop())
+        self.refused(lambda b: entries(b).append(entries(b)[0]))
+        self.refused(lambda b: entries(b)[0].append(1))
+        self.refused(lambda b: entries(b)[0].__setitem__(0, "../candles.csv"))
+        arc = self.arc
+
+        def resealed(b):  # consistent digest and manifest.json hash, but not the result's dataset_files
+            es = entries(b)
+            es[0][2] = "2" * 64
+            b["reproducibility"]["dataset_archive"]["entries_digest"] = arc.entries_digest([tuple(e) for e in es])
+        self.refused(resealed)
+
+    def test_v3_with_missing_identity_or_dataset_or_runtime_disagreement_is_refused(self):
+        self.refused(lambda b: b["result"].__setitem__("manifest_sha256", None))
+        self.refused(lambda b: b["source_identity"]["components"].update({"storage": None}))
+        self.refused(lambda b: b["result"]["runtime"][0].__setitem__(1, "3.0.0"))
+        self.refused(lambda b: b["source_evidence"].__setitem__("replay_status", "replayed"))
+        self.refused(lambda b: b.__setitem__("source_evidence", dict(runstore.SOURCE_EVIDENCE_V2)))
+        self.refused(lambda b: b["storage_limitations"].append("an extra limitation"))
+        self.refused(lambda b: b.__setitem__("storage_limitations", list(runstore.STORAGE_LIMITATIONS)))
+
+    def test_v3_and_v2_cannot_be_relabelled(self):
+        tree = self.tree()
+        tree["format_version"] = 2
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+        v2 = json.loads(runstore._encode_record(self.result, 2)[1])
+        v2["format_version"] = 3
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(v2))
+        v2 = json.loads(LEGACY_V2_RECORD)
+        v2["format_version"] = 3
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(v2))
+        tree = self.tree()
+        tree["format_version"] = 1
+        with self.assertRaises(RunIntegrityError):
+            runstore.decode_record(rehash(tree))
+
+    def test_unsupported_versions_and_a_pre_v3_reader_answer_with_rununsupportederror(self):
+        for version in (0, 4, 5, 99, -3, "3", 3.0, None, True):
+            tree = self.tree()
+            tree["format_version"] = version
+            with self.assertRaises((RunUnsupportedError, RunIntegrityError)):
+                runstore.decode_record(runstore._canonical_bytes(tree))
+        data = runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store))[1]
+        with patch.object(runstore, "SUPPORTED_VERSIONS", (1, 2)):  # exactly what a reader before R3 does with version 3
+            with self.assertRaises(RunUnsupportedError):
+                runstore.decode_record(data)
+        self.assertEqual(runstore.decode_record(data).format_version, 3)
+
+    def test_decoding_is_pure_and_needs_no_archive_or_local_source(self):
+        data = runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store))[1]
+        shutil.rmtree(self.store)
+        self.assertEqual(runstore.decode_record(data).format_version, 3)
+
+    def test_serialization_is_deterministic_and_has_no_float_or_absolute_path(self):
+        a, b = runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store)), runstore._encode_record(self.result, 3, repro.build_reproducibility(self.result, self.store))
+        self.assertEqual(a, b)
+        self.assertNotIn(self.store.encode(), a[1])
+        self.assertNotIn(self.tmp.name.encode(), a[1])
+
+
+class ClassificationTest(V3Base):
+    def test_old_records_without_archives_are_identity_only_and_never_replayable(self):
+        for record, rid in ((LEGACY_V1_RECORD, LEGACY_V1_RUN_ID), (LEGACY_V2_RECORD, LEGACY_V2_RUN_ID)):
+            stored = runstore.decode_record(record, rid)
+            before = runstore.decode_record(record, rid)
+            verdict = repro.classify_run(stored)
+            self.assertEqual((verdict.level, verdict.verified, verdict.replayable), (repro.CLASS_IDENTITY_ONLY, False, False))
+            self.assertEqual(stored, before)  # classification never touches the record
+            other = repro.classify_run(stored, self.store)  # an archive that holds none of its artifacts
+            self.assertEqual((other.level, other.verified, other.replayable), (repro.CLASS_IDENTITY_ONLY, False, False))
+            self.assertTrue(other.problems)
+
+    def test_a_v2_record_with_supplied_hash_verified_artifacts_is_only_the_limited_supplied_state(self):
+        stored = runstore.decode_record(runstore._encode_record(self.result, 2)[1])
+        data = runstore._encode_record(self.result, 2)[1]
+        verdict = repro.classify_run(stored, self.store)
+        self.assertEqual((verdict.level, verdict.verified, verdict.replayable), (repro.CLASS_SUPPLIED_VERIFIED, True, False))
+        self.assertIn("no replay", verdict.statement)
+        self.assertEqual(runstore._encode_record(self.result, 2)[1], data)
+        self.assertEqual(runstore.decode_record(data), stored)  # the original record is untouched
+
+    def test_v3_levels(self):
+        stored = self.save()
+        loaded = load_run(self.root, stored.run_id)
+        self.assertEqual(repro.classify_run(loaded).level, repro.CLASS_ARCHIVE_REFERENCED)
+        self.assertFalse(repro.classify_run(loaded).verified)
+        verdict = repro.classify_run(loaded, self.store)
+        self.assertEqual((verdict.level, verdict.verified, verdict.replayable), (repro.CLASS_ARCHIVE_VERIFIED, True, False))
+        digest = self.dataset.entries[0][2]
+        path = os.path.join(self.store, "objects", "sha256", digest[:2], digest)
+        with open(path, "ab") as handle:
+            handle.write(b"x")
+        failed = repro.classify_run(loaded, self.store)
+        self.assertEqual((failed.level, failed.verified), (repro.CLASS_ARCHIVE_FAILED, False))
+        self.assertTrue(failed.problems)
+        self.assertEqual(load_run(self.root, stored.run_id), loaded)  # the stored record is not modified or invalidated
+
+
+class V3HygieneTest(unittest.TestCase):
+    @staticmethod
+    def imports(name):
+        import ast
+        tree = ast.parse(Path(HERE, name).read_text())
+        modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                modules.add((node.module or "").split(".")[0])
+        return modules
+
+    def test_runstore_keeps_its_stdlib_only_imports_and_never_imports_the_archive(self):
+        self.assertEqual(self.imports("backtest/runstore.py"), {"errno", "hashlib", "json", "os", "re", "stat", "dataclasses", "decimal", "typing", "backtest"})
+
+    def test_repro_module_is_offline_and_adds_no_dependency(self):
+        self.assertEqual(self.imports("backtest_repro.py"), {"hashlib", "os", "sys", "dataclasses", "typing", "backtest_archive", "backtest", "decimal"})
+        text = Path(HERE, "backtest_repro.py").read_text()
+        for needle in ("pickle", "marshal", "importlib", "__import__", "eval(", "exec(", "subprocess", "socket", "environ", "getenv", "urllib", "http", "open(", "ctypes"):
+            self.assertFalse(needle in text, needle)
+
+    def test_the_dataset_entries_digest_formula_is_identical_to_the_archive(self):
+        entries = (("candles.csv", 5, "a" * 64), ("manifest.json", 7, "b" * 64), ("sources.json", 9, "c" * 64))
+        self.assertEqual(runstore.dataset_entries_digest(entries), _archive_module().entries_digest(entries))
+        self.assertEqual(runstore.DATASET_ARCHIVE_SCHEME, _archive_module().DATASET_SCHEME)
+
+    def test_repro_module_is_in_no_source_identity(self):
+        from backtest import engine
+        names = set(engine.ENGINE_SOURCE_PATHS) | set(engine.STORAGE_SOURCE_PATHS)
+        self.assertNotIn("backtest_repro.py", names)
 
 
 if __name__ == "__main__":

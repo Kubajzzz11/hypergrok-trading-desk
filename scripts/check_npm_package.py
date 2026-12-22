@@ -38,7 +38,7 @@ RESOURCES = (
     "hooks/exchange-write-gate.json", "hooks/exchange_write_gate.py",
 )
 SCRIPTS = (
-    "account_read.py", "backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py", "backtest/evaluator.py", "backtest/runstore.py", "backtest_archive.py", "check.sh", "check_grok_template.py", "check_manifests.py",
+    "account_read.py", "backtest/__init__.py", "backtest/dataset.py", "backtest/dsl.py", "backtest/engine.py", "backtest/evaluator.py", "backtest/runstore.py", "backtest_archive.py", "backtest_repro.py", "check.sh", "check_grok_template.py", "check_manifests.py",
     "check_npm_package.py", "check_public_template.py", "cli_contract.py", "cli_journeys.py", "dataset_core.py", "desk_doctor.py",
     "hg_math.py", "opening_bell.py", "release_bump.py", "research_dataset.py", "standing_mandate.py", "stop_cost.py", "test_account_read.py", "test_backtest_dataset.py", "test_backtest_dsl.py", "test_backtest_engine.py", "test_backtest_evaluator.py", "test_backtest_pout_golden.py", "golden/pout_r1.json", "test_backtest_archive.py", "test_backtest_runstore.py", "test_research_dataset.py", "test_check_grok_template.py", "test_check_manifests.py",
     "test_check_npm_package.py", "test_check_public_template.py",
