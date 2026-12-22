@@ -124,9 +124,12 @@ STORAGE_LIMITATIONS_V3 = (
     "The git commit is unavailable (child processes are prohibited). The source manifests cover only the listed engine, dataset-loader and storage files and are not a complete source snapshot.",
     "The archive references were re-verified against the local R2 archive when the record was written. SHA-256 consistency is not authenticity: nothing is signed or externally timestamped, and archive availability is not proof that the data is authentic.",
     "Replay has not been attempted (replay status not_attempted). The record claims no L2 or L3 reproducibility and is not replayable from the record bytes alone; the archive store holds bytes, not a replay result.",
-    "The archive module (backtest_archive.py) that verified the references is not part of any source manifest. The runtime block describes the interpreter that wrote the record; the OS and architecture are informational only.",
+    "The archive module (backtest_archive.py) that verified the references is not part of any source manifest. Only the Python version and implementation and the Decimal precision and rounding are bound to the run (they come from the result). The Decimal backend, Emin, Emax, capitals, clamp and traps were observed when the record was written, may not be those of the process that computed the result, and are listed in runtime.observed_at_write_only; the OS and architecture are informational only.",
     "A stored run is evidence about one dataset under stated assumptions. It is not a Risk PASS or trade approval and does not show profitability or future performance.",
 )
+# Runtime fields NOT bound to the run: result.runtime carries only python version, implementation, Decimal precision and
+# rounding (computed by the engine). These are collected when the record is written and describe the writer's process.
+OBSERVED_AT_WRITE_ONLY = ("decimal_backend", "decimal_context.emin", "decimal_context.emax", "decimal_context.capitals", "decimal_context.clamp", "decimal_context.traps")
 _DECIMAL_SIGNALS = ("Clamped", "DivisionByZero", "Inexact", "InvalidOperation", "Overflow", "Rounded", "Subnormal", "Underflow", "FloatOperation")
 _DECIMAL_ROUNDINGS = ("ROUND_CEILING", "ROUND_DOWN", "ROUND_FLOOR", "ROUND_HALF_DOWN", "ROUND_HALF_EVEN", "ROUND_HALF_UP", "ROUND_UP", "ROUND_05UP")
 _DECIMAL_BACKENDS = ("libmpdec", "pydecimal")
@@ -154,12 +157,35 @@ class RunUnsupportedError(RunStoreError):
     pass
 
 
-@dataclass(frozen=True)
+_ISSUE_TOKEN = object()  # held by this module only; backtest_repro reaches it through _issue_reproducibility after verifying the archive
+
+
 class Reproducibility:
-    """The v3 `reproducibility` block. Only backtest_repro.build_reproducibility should create one: it collects the runtime
-    and re-verifies every archive reference first. runstore itself cannot read the archive; it validates the block strictly
-    on write and on every read, and never trusts it for more than internal consistency."""
-    block: dict
+    """The v3 `reproducibility` block, issued only after the archive was re-verified.
+
+    Construction is gated: `Reproducibility(block)` raises. The sole supported issuer is
+    backtest_repro.build_reproducibility, which collects the runtime and re-verifies every archive reference and then calls
+    the module-private _issue_reproducibility. store_run accepts nothing else for version 3. This makes the supported write
+    path enforceable against a caller that skips the archive; it is not a security boundary against code that reaches into
+    private names or writes record bytes directly (runstore.py cannot read the archive itself: see docs/STAGE1_DECISIONS.md
+    section 12). The block is validated strictly on write and on every read."""
+    __slots__ = ("block",)
+
+    def __init__(self, block, _token=None):
+        if _token is not _ISSUE_TOKEN:
+            raise RunStoreError("reproducibility: evidence can only be issued by backtest_repro.build_reproducibility after the archive is re-verified; nothing was stored")
+        object.__setattr__(self, "block", block)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("Reproducibility is immutable")
+
+    def __delattr__(self, name):
+        raise AttributeError("Reproducibility is immutable")
+
+
+def _issue_reproducibility(block) -> Reproducibility:
+    """Module-private issuer for backtest_repro. Not a public API: calling it without verifying the archive voids the v3 claim."""
+    return Reproducibility(block, _ISSUE_TOKEN)
 
 
 @dataclass(frozen=True)
@@ -505,7 +531,8 @@ def _decode_reproducibility(value, result, identity):
     if result.engine_source_sha256 is None or result.manifest_sha256 is None or identity is None or identity[0] is None or identity[1] is None:
         raise _bad(p, "a format_version 3 record needs an engine source identity and a dataset bundle")
     rt = value["runtime"]
-    _keys(rt, f"{p}.runtime", ("python_version", "python_implementation", "decimal_backend", "decimal_context"))
+    _keys(rt, f"{p}.runtime", ("python_version", "python_implementation", "decimal_backend", "decimal_context", "observed_at_write_only"))
+    _exact(rt["observed_at_write_only"], f"{p}.runtime.observed_at_write_only", list(OBSERVED_AT_WRITE_ONLY))
     version, impl = _str(rt["python_version"], f"{p}.runtime.python_version"), _str(rt["python_implementation"], f"{p}.runtime.python_implementation")
     if not _VERSION_TEXT.match(version) or not _VERSION_TEXT.match(impl):
         raise _bad(f"{p}.runtime", "malformed python version or implementation")
@@ -588,7 +615,7 @@ def _build_body(result, version, reproducibility=None) -> dict:
         "storage_limitations": list(STORAGE_LIMITATIONS_V3 if version == 3 else STORAGE_LIMITATIONS),
     }
     if version == 3:
-        if not isinstance(reproducibility, Reproducibility):
+        if type(reproducibility) is not Reproducibility:
             raise RunStoreError("reproducibility: format_version 3 needs archive-verified evidence from backtest_repro; nothing was stored")
         body["reproducibility"] = json.loads(_canonical_bytes(reproducibility.block))
     return body

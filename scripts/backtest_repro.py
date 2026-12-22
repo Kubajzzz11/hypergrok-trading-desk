@@ -68,6 +68,11 @@ def collect_runtime_evidence() -> dict:
     }
 
 
+# The evaluator Decimal context as this module found it at import. result.runtime binds only precision and rounding, so a
+# change to any other field after import (for example between run_backtest and storage) is refused rather than recorded.
+_IMPORT_DECIMAL_CONTEXT = collect_runtime_evidence()["decimal_context"]
+
+
 def _entries(files):
     return tuple(tuple(entry) for entry in files)
 
@@ -109,6 +114,8 @@ def build_reproducibility(result, archive_root) -> runstore.Reproducibility:
         raise runstore.RunStoreError("result: a format_version 3 record needs both an engine source identity and a dataset bundle; nothing was stored")
     runtime = collect_runtime_evidence()
     context = runtime["decimal_context"]
+    if context != _IMPORT_DECIMAL_CONTEXT:
+        raise runstore.RunStoreError("runtime: the evaluator Decimal context changed after backtest_repro was imported; nothing was stored")
     current = (("python_version", runtime["python_version"]), ("python_implementation", runtime["python_implementation"]),
                ("decimal_precision", str(context["prec"])), ("decimal_rounding", context["rounding"]))
     if _entries(result.runtime) != current:
@@ -127,9 +134,10 @@ def build_reproducibility(result, archive_root) -> runstore.Reproducibility:
     digest = arc.entries_digest(dataset)
     if digest != runstore.dataset_entries_digest(dataset):
         raise runstore.RunStoreError("archive: the dataset entries digest differs from the frozen v3 formula; nothing was stored")
-    return runstore.Reproducibility({
+    return runstore._issue_reproducibility({
         "scheme": runstore.REPRODUCIBILITY_SCHEME,
-        "runtime": {k: runtime[k] for k in ("python_version", "python_implementation", "decimal_backend", "decimal_context")},
+        "runtime": dict({k: runtime[k] for k in ("python_version", "python_implementation", "decimal_backend", "decimal_context")},
+                        observed_at_write_only=list(runstore.OBSERVED_AT_WRITE_ONLY)),
         "informational": runtime["informational"],
         "source_archive": {
             "object_scheme": runstore.SOURCE_OBJECT_SCHEME,

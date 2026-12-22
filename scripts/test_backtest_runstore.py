@@ -1273,6 +1273,66 @@ class V3WriterTest(V3Base):
         self.assertEqual((rt["python_version"], rt["python_implementation"], str(c["prec"]), c["rounding"]),
                          tuple(v for _, v in self.result.runtime))
 
+    def test_forged_reproducibility_cannot_create_an_archive_verified_record_without_an_archive(self):
+        """The audit forgery: a block whose digests match the record's own result, built with no archive root at all."""
+        genuine = repro.build_reproducibility(self.result, self.store).block
+        forged_block = json.loads(json.dumps(genuine))
+        with self.assertRaises(RunStoreError):
+            runstore.Reproducibility(forged_block)  # public construction is refused
+        with self.assertRaises(RunStoreError):
+            runstore.Reproducibility(forged_block, object())  # a guessed token is refused
+        class Duck:  # same shape, never issued
+            block = forged_block
+        class Sub(runstore.Reproducibility):
+            def __init__(self):
+                object.__setattr__(self, "block", forged_block)
+        for forged in (Duck(), forged_block, Sub()):
+            with self.assertRaises(RunStoreError):
+                runstore.save_run(self.root, self.result, 3, forged)
+        shell = object.__new__(runstore.Reproducibility)  # bypass __init__: still nothing to set
+        with self.assertRaises(AttributeError):
+            shell.block = forged_block
+        with self.assertRaises(AttributeError):
+            repro.build_reproducibility(self.result, self.store).block = forged_block
+        self.nothing_written()
+        # An archive that does not verify yields no issued object either, so the supported path stays closed.
+        with self.assertRaises(RunStoreError):
+            repro.build_reproducibility(self.result, os.path.join(self.tmp.name, "no-such-archive"))
+        self.nothing_written()
+
+    def test_decimal_context_mutated_between_run_and_store_is_refused(self):
+        from backtest.evaluator import DECIMAL_CONTEXT
+        import decimal
+        for attr, value in (("Emax", DECIMAL_CONTEXT.Emax - 1), ("Emin", DECIMAL_CONTEXT.Emin + 1), ("capitals", 0), ("clamp", 1)):
+            original = getattr(DECIMAL_CONTEXT, attr)
+            setattr(DECIMAL_CONTEXT, attr, value)  # precision and rounding, the only bound pairs, stay equal
+            try:
+                with self.assertRaises(RunStoreError):
+                    self.save()
+            finally:
+                setattr(DECIMAL_CONTEXT, attr, original)
+        DECIMAL_CONTEXT.traps[decimal.Inexact] = True
+        try:
+            with self.assertRaises(RunStoreError):
+                self.save()
+        finally:
+            DECIMAL_CONTEXT.traps[decimal.Inexact] = False
+        self.nothing_written()
+        self.save()  # restored context writes normally
+
+    def test_only_four_runtime_pairs_are_bound_to_the_run_and_the_rest_is_labelled_observed_at_write(self):
+        self.assertEqual([k for k, _ in self.result.runtime], ["python_version", "python_implementation", "decimal_precision", "decimal_rounding"])
+        rt = self.tree()["body"]["reproducibility"]["runtime"]
+        self.assertEqual(rt["observed_at_write_only"], ["decimal_backend", "decimal_context.emin", "decimal_context.emax",
+                                                        "decimal_context.capitals", "decimal_context.clamp", "decimal_context.traps"])
+        self.assertIn("observed when the record was written", " ".join(runstore.STORAGE_LIMITATIONS_V3))
+        self.refused(lambda b: b["reproducibility"]["runtime"].pop("observed_at_write_only"))
+        self.refused(lambda b: b["reproducibility"]["runtime"].__setitem__("observed_at_write_only", []))
+        # A result handed to a writer whose full context differs: the four bound pairs match, so the record is written but
+        # states the other fields as observed at write, never as the run's own.
+        loaded = load_run(self.root, self.save().run_id)
+        self.assertEqual(loaded.reproducibility["runtime"]["observed_at_write_only"][0], "decimal_backend")
+
     def test_collection_does_not_live_in_the_engine_and_the_engine_identity_is_unchanged(self):
         import backtest.engine as engine
         text = Path(HERE, "backtest", "engine.py").read_text()
