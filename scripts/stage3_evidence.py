@@ -75,6 +75,15 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+REQUIRED_REF = "refs/heads/main"
+
+
+def check_ref(ref):
+    """Main-only guard, independent of the confirmation. A dispatch on any other ref could run a modified copy of this code."""
+    if ref != REQUIRED_REF:
+        raise Refused(f"ref is {ref!r}, not {REQUIRED_REF!r}; dispatch this workflow on main only. No network access or writes were attempted")
+
+
 def check_confirmation(confirm):
     if confirm != "yes":
         raise Refused(f"confirmation is {confirm!r}, not exactly 'yes'; no network access or writes were attempted")
@@ -334,6 +343,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         if a.cmd == "run":
+            check_ref(os.environ.get("GITHUB_REF"))  # before the confirmation, any write, or any network access
             context = {}
             if a.from_github_env:
                 context = {k.lower(): os.environ.get(k) for k in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_WORKFLOW")}

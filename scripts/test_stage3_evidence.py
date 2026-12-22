@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(os.path.dirname(os.path.abspath(__file__)))
@@ -88,7 +89,7 @@ class GateTest(Base):
         self.assertEqual(fx.calls, [])
 
     def test_cli_refusal_exit_code(self):
-        with contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}):
             self.assertEqual(ev.main(["run", "--evidence", str(self.evidence), "--confirm", "no"]), 2)
         self.assertFalse(self.evidence.exists())
 
@@ -273,7 +274,7 @@ class ExceptionPreservationTest(Base):
         orig = ev.run_experiment
         ev.run_experiment = boom
         try:
-            with contextlib.redirect_stderr(io.StringIO()) as err:
+            with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}):
                 self.assertEqual(ev.main(["run", "--evidence", str(self.evidence), "--confirm", "yes"]), 3)
         finally:
             ev.run_experiment = orig
@@ -349,6 +350,24 @@ class ManifestTest(Base):
         self.assertTrue(ev.verify_manifest(self.evidence))
 
 
+class RefGuardTest(unittest.TestCase):
+    def test_non_main_ref_refused_even_with_yes_and_nothing_written(self):
+        import tempfile
+        for ref in (None, "", "refs/heads/feature", "refs/heads/main2", "refs/tags/main", "refs/pull/1/merge"):
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
+                if ref is None:
+                    os.environ.pop("GITHUB_REF", None)
+                else:
+                    os.environ["GITHUB_REF"] = ref
+                evidence = Path(d) / "ev"
+                with mock.patch.object(ev, "run_experiment", side_effect=AssertionError("must not run")):
+                    self.assertEqual(ev.main(["run", "--evidence", str(evidence), "--confirm", "yes"]), 2)
+                self.assertFalse(evidence.exists())
+
+    def test_main_ref_passes_guard(self):
+        ev.check_ref("refs/heads/main")
+
+
 class WorkflowGuardTest(unittest.TestCase):
     """Text-level guard (stdlib only, no YAML parser) on the installed, executable workflow."""
     def text(self):
@@ -400,6 +419,14 @@ class WorkflowGuardTest(unittest.TestCase):
         upload = t[t.index("Upload evidence bundle"):]
         self.assertNotIn("continue-on-error", t)
         self.assertIn("if-no-files-found: error", upload)
+
+    def test_main_only_job_guard_independent_of_confirm(self):
+        t = self.text()
+        job = t[t.index("  evidence:"):]
+        head = job[:job.index("steps:")]
+        self.assertRegex(head, r"(?m)^    if: \$\{\{ github\.ref == 'refs/heads/main' \}\}$")
+        self.assertNotIn("confirm", head.split("if:")[1].splitlines()[0].lower())
+        self.assertIn("GITHUB_REF", Path(ev.__file__).read_text())
 
     def test_untrusted_inputs_only_via_env(self):
         t = self.text()

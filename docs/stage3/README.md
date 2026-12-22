@@ -2,6 +2,7 @@
 
 The canonical workflow is [`.github/workflows/stage3-evidence.yml`](../../.github/workflows/stage3-evidence.yml); there is no second copy. Merging it does not authorize a run: the first dispatch needs separate explicit maintainer approval.
 
+- **Dispatch must target `main`.** The job has `if: github.ref == 'refs/heads/main'`, so any other ref skips it, and `stage3_evidence.py run` independently refuses unless `GITHUB_REF` is `refs/heads/main` (exit 2, before any write or network access). `confirm: yes` does not bypass either check.
 - **Trigger:** `workflow_dispatch` only, with one input. `confirm` is a choice defaulting to `no`; anything other than `yes` stops before network access or writes.
 - **Permissions:** `contents: read` only. `actions/upload-artifact` talks to the runtime artifact service, not the `GITHUB_TOKEN`. No secrets, keys or environment; checkout uses `persist-credentials: false`.
 - **Pins (audited at these exact SHAs; each `action.yml` declares node24):**
