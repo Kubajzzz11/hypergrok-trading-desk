@@ -224,11 +224,6 @@ def _runtime() -> Tuple[Tuple[str, str], ...]:
             ("decimal_precision", str(_C.prec)), ("decimal_rounding", str(_C.rounding)))
 
 
-def _shown(value) -> str:
-    text = str(value)
-    return text if len(text) <= 80 else text[:77] + "..."
-
-
 # ---- Strategy inspection ------------------------------------------------------------
 
 
@@ -623,7 +618,7 @@ def _result(*, verdict, reasons, spec=None, dataset=None, config=None, sim=None)
             ("initial_equity", config.initial_equity), ("taker_fee_bps", config.taker_fee_bps),
             ("slippage_bps", config.slippage_bps), ("score_start_ms", config.score_start_ms),
             ("score_end_ms", config.score_end_ms)))
-        cfg_pairs = tuple((name, _shown(text)) for name, text in full_pairs)  # display only; may be shortened
+        cfg_pairs = full_pairs  # the full effective config, never shortened (issue #11 item 9)
         if not _config_problems(config):
             cfg_hash = _sha256(json.dumps(full_pairs, separators=(",", ":")))  # complete values, never shortened
     name = content = spec_hash = None

@@ -446,11 +446,14 @@ class DeterminismAndImmutabilityTest(unittest.TestCase):
         prefix = "10." + "0" * 80  # str() is longer than the 80 character display limit
         first = dataclasses.replace(cfg(120), taker_fee_bps=D(prefix + "1"))
         second = dataclasses.replace(cfg(120), taker_fee_bps=D(prefix + "2"))
-        self.assertEqual(eng._shown(first.taker_fee_bps), eng._shown(second.taker_fee_bps))  # display collides
         a, b = run_backtest(self.spec, data, first), run_backtest(self.spec, data, second)
         self.assertIsNotNone(a.config_sha256)
         self.assertNotEqual(a.config_sha256, b.config_sha256)
-        self.assertTrue(dict(a.config)["taker_fee_bps"].endswith("..."))
+        # The result carries the full effective config, never a shortened display form (issue #11 item 9).
+        self.assertEqual(dict(a.config)["taker_fee_bps"], str(first.taker_fee_bps))
+        self.assertEqual(dict(b.config)["taker_fee_bps"], str(second.taker_fee_bps))
+        self.assertNotEqual(a.config, b.config)
+        self.assertNotIn("...", dict(a.config)["taker_fee_bps"])
 
 
 class VerdictAndEvidenceTest(unittest.TestCase):
