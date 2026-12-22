@@ -350,6 +350,117 @@ class ManifestTest(Base):
         self.assertTrue(ev.verify_manifest(self.evidence))
 
 
+class HiddenArchiveTest(Base):
+    """Synthetic evidence tree with a real archive-style hidden lock; no network, no collection."""
+    LOCK = "archive/.archive.lock"
+
+    def make(self, lock=b""):
+        for d in ("archive/objects/sha256/ab", "archive/datasets", "reports"):
+            (self.evidence / d).mkdir(parents=True, exist_ok=True)
+        (self.evidence / "archive/objects/sha256/ab/obj").write_text("o")
+        (self.evidence / "archive/datasets/d.json").write_text("{}")
+        (self.evidence / "reports/index.json").write_text("{}")
+        if lock is not None:
+            (self.evidence / self.LOCK).write_bytes(lock)
+
+    def upload_tree(self, dest):
+        """What upload-artifact with include-hidden-files: false carries: everything not hidden, as a ZIP."""
+        import zipfile
+        zpath = self.dir / "artifact.zip"
+        with zipfile.ZipFile(zpath, "w") as z:
+            for p in sorted(self.evidence.rglob("*")):
+                rel = p.relative_to(self.evidence).as_posix()
+                if p.is_file() and not any(x.startswith(".") for x in rel.split("/")):
+                    z.write(p, rel)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(dest)
+        return zpath
+
+    def test_lock_excluded_truthfully_and_downloaded_zip_verifies(self):
+        self.make()
+        m = ev.write_manifest(self.evidence)
+        self.assertEqual(m["excluded_transient"], [self.LOCK])
+        self.assertNotIn(self.LOCK, [e["path"] for e in m["files"]])
+        self.assertTrue(all(not e["path"].split("/")[-1].startswith(".") for e in m["files"]))
+        self.assertEqual(ev.verify_manifest(self.evidence), [])  # pre-upload, lock present
+        out = self.dir / "downloaded"
+        self.upload_tree(out)
+        self.assertFalse((out / self.LOCK).exists())
+        self.assertEqual(ev.verify_manifest(out), [])  # post-download, via the CLI too
+        self.assertEqual(ev.main(["verify", str(out)]), 0)
+
+    def test_manifest_deterministic_with_and_without_lock(self):
+        self.make()
+        a = ev.build_manifest(self.evidence)
+        (self.evidence / self.LOCK).unlink()
+        b = ev.build_manifest(self.evidence)
+        self.assertEqual(a["files"], b["files"])
+
+    def test_downloaded_zip_missing_required_file_fails(self):
+        self.make()
+        ev.write_manifest(self.evidence)
+        out = self.dir / "downloaded"
+        self.upload_tree(out)
+        (out / "archive/datasets/d.json").unlink()
+        self.assertTrue(any("d.json: missing" in p for p in ev.verify_manifest(out)))
+
+    def test_downloaded_zip_with_unexpected_file_fails(self):
+        self.make()
+        ev.write_manifest(self.evidence)
+        out = self.dir / "downloaded"
+        self.upload_tree(out)
+        (out / "extra.txt").write_text("x")
+        self.assertTrue(any("not in manifest" in p for p in ev.verify_manifest(out)))
+
+    def test_nonempty_or_wrong_type_lock_refused(self):
+        self.make(lock=b"data")
+        with self.assertRaises(ev.Refused):
+            ev.build_manifest(self.evidence)
+        (self.evidence / self.LOCK).unlink()
+        (self.evidence / self.LOCK).mkdir()
+        with self.assertRaises(ev.Refused):
+            ev.build_manifest(self.evidence)
+
+    def test_other_hidden_paths_refused(self):
+        self.make()
+        for rel in ("archive/.tmp-0123", ".hidden", "reports/.x"):
+            with self.subTest(rel=rel):
+                (self.evidence / rel).write_text("x")
+                with self.assertRaises(ev.Refused):
+                    ev.build_manifest(self.evidence)
+                (self.evidence / rel).unlink()
+        (self.evidence / "archive/.d").mkdir()
+        with self.assertRaises(ev.Refused):
+            ev.build_manifest(self.evidence)
+
+    def test_lock_symlink_refused(self):
+        self.make(lock=None)
+        (self.evidence / self.LOCK).symlink_to(self.dir / "outside")
+        with self.assertRaises(ev.Refused):
+            ev.build_manifest(self.evidence)
+
+    def test_legacy_manifest_listing_lock_is_reported_not_verified(self):
+        """Models the existing run 51106341358 ZIP: manifest lists the lock, the upload lacks it."""
+        self.make(lock=None)
+        good = ev.build_manifest(self.evidence)
+        good["files"].append({"path": self.LOCK, "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"})
+        good["files"].sort(key=lambda e: e["path"])
+        (self.evidence / ev.MANIFEST_NAME).write_text(json.dumps(good))
+        problems = ev.verify_manifest(self.evidence)
+        self.assertTrue(any(f"{self.LOCK}: missing" in p for p in problems))
+
+    def test_hostile_excluded_transient_rejected(self):
+        self.make()
+        m = ev.build_manifest(self.evidence)
+        m["excluded_transient"] = ["reports/index.json"]
+        (self.evidence / ev.MANIFEST_NAME).write_text(json.dumps(m))
+        self.assertTrue(any("excluded_transient" in p for p in ev.verify_manifest(self.evidence)))
+
+    def test_workflow_still_drops_hidden_files_so_manifest_must_not_need_them(self):
+        t = WORKFLOW.read_text()
+        self.assertEqual(re.findall(r"include-hidden-files:\s*(\S+)", t), ["false"])
+
+
 class RefGuardTest(unittest.TestCase):
     def test_non_main_ref_refused_even_with_yes_and_nothing_written(self):
         import tempfile
