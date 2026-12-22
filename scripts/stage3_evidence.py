@@ -49,11 +49,18 @@ LIMITATIONS = (
     "SHA-256 hashes are integrity checks, not authenticity or tamper-proofing.",
     "Replay status remains not_attempted. GitHub Actions artifacts are time-limited storage, not permanent archival.",
 )
-MAX_RETENTION_DAYS = 400  # sanity bound only; the real ceiling is the repository/account policy and is a maintainer decision.
+# Maintainer decision: 90 days. The workflow pins `retention-days: 90` literally; there is no input to override it. The
+# upload-artifact action documents 90 as its maximum unless the repository setting changes it, so a lower repository
+# policy may reject the upload. The upload then fails visibly; retention is never silently downgraded.
+ARTIFACT_RETENTION_DAYS = 90
 
 
 class Refused(Exception):
     """A gate failed; nothing past it ran."""
+
+
+class FinalizationError(Exception):
+    """Failure status, index or manifest could not be written: evidence is NOT preserved and must not be uploaded."""
 
 
 def _sha256(path):
@@ -71,12 +78,6 @@ def utc_now():
 def check_confirmation(confirm):
     if confirm != "yes":
         raise Refused(f"confirmation is {confirm!r}, not exactly 'yes'; no network access or writes were attempted")
-
-
-def check_retention(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,3}", value) or int(value) > MAX_RETENTION_DAYS:
-        raise Refused("retention_days must be an explicit integer 1..%d chosen by the maintainer (0 means 'repository default' and is refused)" % MAX_RETENTION_DAYS)
-    return int(value)
 
 
 # ---------------------------------------------------------------- manifest
@@ -109,7 +110,10 @@ def build_manifest(root):
 
 def write_manifest(root):
     data = build_manifest(root)
-    (Path(root) / MANIFEST_NAME).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    root = Path(root)
+    tmp = root.parent / (root.name + ".manifest.tmp")  # outside the bundle, so a crash never leaves a stray file inside it
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, root / MANIFEST_NAME)  # atomic: the manifest either exists complete or not at all
     return data
 
 
@@ -211,25 +215,17 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
-def run_experiment(evidence, confirm, retention_days, context, execute=default_exec, now=utc_now):
-    """Returns (exit_code, status). Raises Refused before any write if the confirmation or retention gate fails."""
+def run_experiment(evidence, confirm, context, execute=default_exec, now=utc_now):
+    """Returns (exit_code, status). Raises Refused before any write if the confirmation gate fails, and FinalizationError
+    if a failure could not even be recorded."""
     check_confirmation(confirm)
-    retention = check_retention(retention_days)
     evidence = Path(evidence)
     if evidence.exists():
         raise Refused(f"{evidence} already exists; the evidence root must be new")
     evidence.mkdir(parents=True)
     cfg, bundle, archive, runs, reports = (evidence / "config", evidence / "dataset", evidence / "archive",
                                            evidence / "runs", evidence / "reports")
-    cfg.mkdir()
-    archive.mkdir()
-    runs.mkdir()
-    write_json(cfg / "strategy.json", STRATEGY)
-    write_json(cfg / "effective_config.json", {"pinned": PINNED, "strategy_file": "config/strategy.json",
-                                               "strategy_sha256": _sha256(cfg / "strategy.json"),
-                                               "ema_semantics": "DSL ema: one bounded smoothing step from an SMA seed; not recursive EMA",
-                                               "requested_artifact_retention_days": retention})
-    status = {"state": "started", "stage": "collect", "failure": None, "collection_started_utc": now(), "context": context,
+    status = {"state": "started", "stage": "setup", "failure": None, "collection_started_utc": now(), "context": context,
               "collector_as_of_ms": None, "run_ids": {}, "verdicts": {}}
 
     def finish(code, state, failure=None):
@@ -242,6 +238,29 @@ def run_experiment(evidence, confirm, retention_days, context, execute=default_e
     def log(name, rc, out, err):
         (evidence / f"{name}.log").write_text(f"exit_code: {rc}\n--- stdout ---\n{out}\n--- stderr ---\n{err}\n")
 
+    try:
+        return _orchestrate(evidence, cfg, bundle, archive, runs, reports, status, finish, log, execute, now)
+    except Exception as exc:  # noqa: BLE001 - recorded, never swallowed: the job still fails (exit 1)
+        failure = f"unexpected {type(exc).__name__} during stage {status['stage']!r}: {exc}; run is not complete"
+        try:
+            if (evidence / MANIFEST_NAME).exists():
+                (evidence / MANIFEST_NAME).unlink()  # a manifest from a half-finished finalization must not gate an upload
+            return finish(1, "failed_exception", failure)
+        except Exception as fin:  # noqa: BLE001
+            raise FinalizationError(f"{failure}; additionally could not write status/index/manifest "
+                                    f"({type(fin).__name__}: {fin}); evidence is NOT preserved") from exc
+
+
+def _orchestrate(evidence, cfg, bundle, archive, runs, reports, status, finish, log, execute, now):
+    cfg.mkdir()
+    archive.mkdir()
+    runs.mkdir()
+    write_json(cfg / "strategy.json", STRATEGY)
+    write_json(cfg / "effective_config.json", {"pinned": PINNED, "strategy_file": "config/strategy.json",
+                                               "strategy_sha256": _sha256(cfg / "strategy.json"),
+                                               "ema_semantics": "DSL ema: one bounded smoothing step from an SMA seed; not recursive EMA",
+                                               "artifact_retention_days": ARTIFACT_RETENTION_DAYS})
+    status["stage"] = "collect"
     rc, out, err = execute(collector_command(bundle))
     log("collector", rc, out, err)
     if rc != 0:
@@ -285,7 +304,7 @@ def write_index(evidence, status):
              "collection_started_utc": status["collection_started_utc"], "collector_as_of_ms": status.get("collector_as_of_ms"),
              "dataset_bundle_manifest_sha256": status.get("bundle_manifest_sha256"),
              "run_ids": status["run_ids"], "verdicts": status["verdicts"],
-             "strategy_sha256": _sha256(evidence / "config" / "strategy.json"),
+             "strategy_sha256": _sha256(evidence / "config" / "strategy.json") if (evidence / "config" / "strategy.json").is_file() else None,
              "replay_status": "not_attempted", "limitations": list(LIMITATIONS),
              "layout": {"dataset/": "verified bundle exactly as collected", "archive/": "R2 source and dataset archive objects and manifests",
                         "runs/": "v3 run records, one per slippage case", "reports/": "per-case trades.csv, equity_curve.csv, report.txt, summary.json and index.json",
@@ -307,7 +326,6 @@ def main(argv=None):
     r = sub.add_parser("run", help="gate, collect, verify, simulate and write the evidence bundle")
     r.add_argument("--evidence", type=Path, required=True, help="new evidence root; must not exist")
     r.add_argument("--confirm", required=True, help="must be exactly 'yes'")
-    r.add_argument("--retention-days", required=True, help="maintainer-chosen artifact retention; validated, never defaulted")
     r.add_argument("--from-github-env", action="store_true", help="record GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GITHUB_WORKFLOW")
     m = sub.add_parser("manifest", help="write the SHA-256 manifest for a directory")
     m.add_argument("root", type=Path)
@@ -319,7 +337,7 @@ def main(argv=None):
             context = {}
             if a.from_github_env:
                 context = {k.lower(): os.environ.get(k) for k in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_WORKFLOW")}
-            code, status = run_experiment(a.evidence, a.confirm, a.retention_days, context)
+            code, status = run_experiment(a.evidence, a.confirm, context)
             print(f"stage3 evidence: {status['state']}" + (f": {status['failure']}" if status["failure"] else ""))
             return code
         if a.cmd == "manifest":
@@ -332,6 +350,9 @@ def main(argv=None):
     except Refused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
+    except FinalizationError as exc:
+        print(f"FAILED, EVIDENCE NOT PRESERVED: {exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

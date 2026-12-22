@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 import stage3_evidence as ev  # noqa: E402
 
 ROOT = HERE.parent
-WORKFLOWS = [ROOT / ".github/workflows/stage3-evidence.yml", ROOT / "docs/stage3/stage3-evidence.workflow.yml"]
+WORKFLOW = ROOT / ".github/workflows/stage3-evidence.yml"  # the only executable copy; a staged docs copy must not exist
 
 
 def good_manifest(**over):
@@ -67,8 +67,8 @@ class Base(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.evidence = self.dir / "evidence"
 
-    def run_ev(self, fx, confirm="yes", retention="30"):
-        return ev.run_experiment(self.evidence, confirm, retention, {"github_sha": "abc"}, execute=fx, now=lambda: "2026-01-01T00:00:00Z")
+    def run_ev(self, fx, confirm="yes"):
+        return ev.run_experiment(self.evidence, confirm, {"github_sha": "abc"}, execute=fx, now=lambda: "2026-01-01T00:00:00Z")
 
 
 class GateTest(Base):
@@ -77,14 +77,6 @@ class GateTest(Base):
             fx = FakeExec()
             with self.subTest(c=c), self.assertRaises(ev.Refused):
                 self.run_ev(fx, confirm=c)
-            self.assertEqual(fx.calls, [])
-            self.assertFalse(self.evidence.exists())
-
-    def test_retention_must_be_explicit_and_nonzero(self):
-        for r in ("", "0", "-1", "abc", "1.5", "99999", None, "030"):
-            fx = FakeExec()
-            with self.subTest(r=r), self.assertRaises(ev.Refused):
-                self.run_ev(fx, retention=r)
             self.assertEqual(fx.calls, [])
             self.assertFalse(self.evidence.exists())
 
@@ -97,7 +89,7 @@ class GateTest(Base):
 
     def test_cli_refusal_exit_code(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(ev.main(["run", "--evidence", str(self.evidence), "--confirm", "no", "--retention-days", "30"]), 2)
+            self.assertEqual(ev.main(["run", "--evidence", str(self.evidence), "--confirm", "no"]), 2)
         self.assertFalse(self.evidence.exists())
 
 
@@ -205,6 +197,96 @@ class SequenceTest(Base):
         self.assertEqual((code, status["state"]), (1, "failed_run"))
 
 
+class RaisingExec(FakeExec):
+    """Raises on the chosen script after the collector has already written the dataset."""
+    def __init__(self, boom_on, exc, **kw):
+        super().__init__(**kw)
+        self.boom_on, self.exc = boom_on, exc
+
+    def __call__(self, cmd):
+        name = Path(cmd[1]).name + (" --verify" if "--verify" in cmd else "")
+        if name == self.boom_on:
+            self.calls.append(cmd)
+            raise self.exc
+        return super().__call__(cmd)
+
+
+class ExceptionPreservationTest(Base):
+    def assert_preserved(self, code, status, exc_name, stage):
+        self.assertEqual((code, status["state"]), (1, "failed_exception"))
+        self.assertIn(exc_name, status["failure"])
+        self.assertIn(repr(stage), status["failure"])
+        self.assertIn("not complete", status["failure"])
+        self.assertEqual(ev.verify_manifest(self.evidence), [])
+        idx = json.loads((self.evidence / "INDEX.json").read_text())
+        self.assertEqual((idx["status"], idx["stage_reached"]), ("failed_exception", stage))
+        self.assertTrue((self.evidence / "dataset/manifest.json").exists())  # collected dataset is kept and hashed
+        self.assertIn("dataset/manifest.json", {e["path"] for e in ev.build_manifest(self.evidence)["files"]})
+
+    def test_exception_after_collection_preserves_dataset_and_status(self):
+        code, status = self.run_ev(RaisingExec("research_dataset.py --verify", OSError("disk on fire")))
+        self.assert_preserved(code, status, "OSError", "verify")
+        self.assertIn("disk on fire", status["failure"])
+
+    def test_exception_during_runner_invocation_preserves_evidence(self):
+        fx = RaisingExec("stage3_run.py", RuntimeError("runner crashed"))
+        code, status = self.run_ev(fx)
+        self.assert_preserved(code, status, "RuntimeError", "simulate")
+        self.assertEqual(status["run_ids"], {})
+
+    def test_malformed_json_after_collection_is_recorded_not_swallowed(self):
+        class Bad(FakeExec):
+            def __call__(self, cmd):
+                rc = super().__call__(cmd)
+                if Path(cmd[1]).name == "stage3_run.py":
+                    (Path(cmd[cmd.index("--out") + 1]) / "index.json").write_text("{not json")
+                return rc
+        code, status = self.run_ev(Bad())
+        self.assertEqual((code, status["state"]), (1, "failed_run"))
+        self.assertEqual(ev.verify_manifest(self.evidence), [])
+
+    def test_cli_exits_nonzero_on_exception(self):
+        orig = ev.default_exec
+        ev.default_exec = lambda cmd: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = ev.run_experiment(self.evidence, "yes", {}, execute=ev.default_exec)[0]
+        finally:
+            ev.default_exec = orig
+        self.assertEqual(code, 1)
+        self.assertEqual(ev.verify_manifest(self.evidence), [])
+
+    def test_finalization_failure_is_loud_and_leaves_no_manifest(self):
+        orig = ev.write_manifest
+        ev.write_manifest = lambda root: (_ for _ in ()).throw(OSError("cannot write"))
+        try:
+            with self.assertRaises(ev.FinalizationError) as cm:
+                self.run_ev(RaisingExec("stage3_run.py", RuntimeError("runner crashed")))
+            self.assertIn("NOT preserved", str(cm.exception))
+            self.assertFalse((self.evidence / ev.MANIFEST_NAME).exists())  # workflow upload gate stays closed
+        finally:
+            ev.write_manifest = orig
+
+    def test_main_maps_finalization_failure_to_exit_3(self):
+        def boom(*a, **k):
+            raise ev.FinalizationError("x")
+        orig = ev.run_experiment
+        ev.run_experiment = boom
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ev.main(["run", "--evidence", str(self.evidence), "--confirm", "yes"]), 3)
+        finally:
+            ev.run_experiment = orig
+        self.assertIn("NOT PRESERVED", err.getvalue())
+
+    def test_manifest_write_is_atomic_and_leaves_no_temp_inside_bundle(self):
+        (self.evidence).mkdir()
+        (self.evidence / "a.txt").write_text("a")
+        ev.write_manifest(self.evidence)
+        self.assertEqual(sorted(p.name for p in self.evidence.iterdir()), ["MANIFEST.sha256.json", "a.txt"])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["evidence"])
+
+
 class ManifestTest(Base):
     def make(self):
         (self.evidence / "a").mkdir(parents=True)
@@ -268,60 +350,66 @@ class ManifestTest(Base):
 
 
 class WorkflowGuardTest(unittest.TestCase):
-    """Text-level guard (stdlib only, no YAML parser). Applies to the installed workflow and to the staged copy."""
-    def files(self):
-        found = [p for p in WORKFLOWS if p.exists()]
-        self.assertTrue(found, "no stage3 workflow found")
-        return found
+    """Text-level guard (stdlib only, no YAML parser) on the installed, executable workflow."""
+    def text(self):
+        self.assertTrue(WORKFLOW.is_file(), f"{WORKFLOW} must exist: a staged non-executable copy does not count")
+        return WORKFLOW.read_text()
+
+    def test_no_staged_duplicate_workflow_exists(self):
+        stray = [p for p in (ROOT / "docs").rglob("*") if p.is_file() and "workflow" in p.name and p.suffix in (".yml", ".yaml")]
+        self.assertEqual(stray, [])
+        self.assertEqual(sorted(p.name for p in (ROOT / ".github/workflows").glob("stage3*")), ["stage3-evidence.yml"])
 
     def test_only_manual_trigger_and_confirmation_defaults_no(self):
-        for p in self.files():
-            t = p.read_text()
-            on = re.search(r"^on:\n((?:[ \t]+.*\n|\n)+)", t, re.M).group(1)
-            self.assertEqual(re.findall(r"^  (\w+):", on, re.M), ["workflow_dispatch"], p)
-            for bad in ("push", "pull_request", "schedule", "workflow_run", "repository_dispatch", "workflow_call", "pull_request_target"):
-                self.assertNotRegex(t, rf"^\s*{bad}\s*:", p)
-            self.assertNotIn("cron", t)
-            conf = re.search(r"confirm:\n(?:        .*\n)+", t).group(0)
-            self.assertIn("type: choice", conf)
-            self.assertIn('default: "no"', conf)
-            self.assertIn('options: ["no", "yes"]', conf)
-            retention = re.search(r"retention_days:\n(?:        .*\n)+", t).group(0)
-            self.assertNotRegex(retention, r"(?m)^\s+default:")
+        t = self.text()
+        on = re.search(r"^on:\n((?:[ \t]+.*\n|\n)+)", t, re.M).group(1)
+        self.assertEqual(re.findall(r"^  (\w+):", on, re.M), ["workflow_dispatch"])
+        for bad in ("push", "pull_request", "schedule", "workflow_run", "repository_dispatch", "workflow_call", "pull_request_target"):
+            self.assertNotRegex(t, rf"^\s*{bad}\s*:")
+        self.assertNotIn("cron", t)
+        self.assertEqual(re.findall(r"^      (\w+):\n", on, re.M), ["confirm"])  # the only input
+        conf = re.search(r"confirm:\n(?:        .*\n)+", t).group(0)
+        self.assertIn("type: choice", conf)
+        self.assertIn('default: "no"', conf)
+        self.assertIn('options: ["no", "yes"]', conf)
+        self.assertNotIn("retention_days", t)
+        self.assertNotIn("--retention-days", t)
 
     def test_permissions_least_privilege_and_no_secrets(self):
-        for p in self.files():
-            t = p.read_text()
-            self.assertEqual(re.findall(r"^permissions:\n((?:  .*\n)+)", t, re.M), ["  contents: read\n"], p)
-            self.assertNotRegex(t, r"write-all|:\s*write\b|id-token")
-            self.assertNotIn("secrets.", t)
-            self.assertNotIn("persist-credentials: true", t)
-            self.assertIn("persist-credentials: false", t)
-            self.assertNotRegex(t, r"^\s*environment:")
+        t = self.text()
+        self.assertEqual(re.findall(r"^permissions:\n((?:  .*\n)+)", t, re.M), ["  contents: read\n"])
+        self.assertNotRegex(t, r"write-all|:\s*write\b|id-token")
+        self.assertNotIn("secrets.", t)
+        self.assertNotIn("persist-credentials: true", t)
+        self.assertIn("persist-credentials: false", t)
+        self.assertNotRegex(t, r"^\s*environment:")
 
-    def test_actions_pinned_to_full_sha_and_retention_not_hardcoded(self):
-        for p in self.files():
-            t = p.read_text()
-            uses = re.findall(r"uses:\s*(\S+)", t)
-            self.assertEqual(len(uses), 3, uses)
-            for u in uses:
-                self.assertRegex(u, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-            self.assertRegex(t, r"retention-days:\s*\$\{\{ inputs\.retention_days \}\}")
-            self.assertNotRegex(t, r"retention-days:\s*\d")
+    def test_actions_pinned_to_audited_shas_and_retention_is_90(self):
+        t = self.text()
+        uses = re.findall(r"uses:\s*(\S+)", t)
+        self.assertEqual(uses, ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                                "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+                                "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"])
+        self.assertEqual(re.findall(r"retention-days:\s*(\S+)", t), ["90"])
+        self.assertEqual(ev.ARTIFACT_RETENTION_DAYS, 90)
+
+    def test_upload_gated_on_verified_manifest(self):
+        t = self.text()
+        self.assertRegex(t, r"id: verify")
+        self.assertIn("steps.verify.outcome == 'success'", t)
+        upload = t[t.index("Upload evidence bundle"):]
+        self.assertNotIn("continue-on-error", t)
+        self.assertIn("if-no-files-found: error", upload)
 
     def test_untrusted_inputs_only_via_env(self):
-        for p in self.files():
-            t = p.read_text()
-            for m in re.finditer(r"run: \|?\n?((?:\s{10,}.*\n)+)", t):
-                self.assertNotIn("${{", m.group(1), "expression interpolated into a shell script")
+        t = self.text()
+        for m in re.finditer(r"run: \|?\n?((?:\s{10,}.*\n)+)", t):
+            self.assertNotIn("${{", m.group(1), "expression interpolated into a shell script")
 
-    def test_no_additional_experiments_and_upload_failure_is_visible(self):
-        for p in self.files():
-            t = p.read_text()
-            self.assertNotRegex(t, r"(?m)^[^#\n]*research_dataset\.py")  # collector is reached only through stage3_evidence.py
-            self.assertEqual(t.count("stage3_evidence.py run"), 1)
-            self.assertIn("if-no-files-found: error", t)
-            self.assertNotIn("continue-on-error", t)
+    def test_no_additional_experiments(self):
+        t = self.text()
+        self.assertNotRegex(t, r"(?m)^[^#\n]*research_dataset\.py")  # collector is reached only through stage3_evidence.py
+        self.assertEqual(t.count("stage3_evidence.py run"), 1)
 
 
 if __name__ == "__main__":
