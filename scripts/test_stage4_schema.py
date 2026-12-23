@@ -179,6 +179,24 @@ class Objects(unittest.TestCase):
         p["initial_equity"] = "0.000"
         self.assertIn("schema_violation", sch.validate_prereg(p)[0])
 
+    def test_malformed_cost_case_ids_rejected_without_exceptions(self):
+        for bad in (["x"], {"a": 1}, 5, None):
+            p = prereg()
+            p["cost_cases"][0]["cost_case_id"] = bad
+            self.assertIn("schema_violation", sch.validate_prereg(p)[0])
+        p = prereg()
+        p["cost_cases"].append("not-a-dict")
+        self.assertIn("schema_violation", sch.validate_prereg(p)[0])
+
+    def test_malformed_spent_intervals_are_coded_not_raised(self):
+        base = lambda: prereg()["spent_intervals"][0]  # noqa: E731
+        bads = [dict(base(), start_ms="a"), dict(base(), end_ms=1.5), dict(base(), start_ms=True),
+                dict(base(), label=["x"]), dict(base(), start_ms=10, end_ms=5), {"label": "x"}, "x"]
+        for b in bads:
+            p = prereg()
+            p["spent_intervals"].append(b)
+            self.assertIn("schema_violation", sch.validate_prereg(p)[0])
+
     def test_prereg_slices_must_partition(self):
         for mutate in (lambda s: s[1].update(start_ms=s[1]["start_ms"] + 3600000),
                        lambda s: s[1].update(start_ms=s[1]["start_ms"] - 3600000),

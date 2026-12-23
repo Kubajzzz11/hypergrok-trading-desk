@@ -363,7 +363,9 @@ def validate_prereg(p):
             codes += validate_cost_case(c)
         ids = [c.get("cost_case_id") for c in cases if isinstance(c, dict)]
         kinds = [c.get("cost_kind") for c in cases if isinstance(c, dict)]
-        if len(set(ids)) != len(ids) or kinds.count("reference_zero_cost") != 1 or "ref" not in ids:
+        if not all(isinstance(i, str) for i in ids) or any(not isinstance(c, dict) for c in cases):
+            codes.append("schema_violation")        # unhashable/non-string ids are never put in a set
+        elif len(set(ids)) != len(ids) or kinds.count("reference_zero_cost") != 1 or "ref" not in ids:
             codes.append("schema_violation")
     # slices partition the span exactly
     sl = p["slices"]
@@ -383,7 +385,10 @@ def validate_prereg(p):
         codes.append("schema_violation")
     # spent intervals must carry the Stage 3 window
     sp = p["spent_intervals"]
-    if not (isinstance(sp, list) and all(isinstance(s, dict) and set(s) == {"label", "start_ms", "end_ms"} for s in sp)):
+    if not (isinstance(sp, list) and all(
+            isinstance(s, dict) and set(s) == {"label", "start_ms", "end_ms"} and isinstance(s["label"], str)
+            and type(s["start_ms"]) is int and type(s["end_ms"]) is int and s["start_ms"] < s["end_ms"]
+            for s in sp)):
         codes.append("schema_violation")
     else:
         if not any(s["label"] == "stage3_window" and s["start_ms"] <= STAGE3_SPENT[0]

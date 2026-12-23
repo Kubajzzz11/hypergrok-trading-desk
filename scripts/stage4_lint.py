@@ -196,6 +196,9 @@ def lint_report(text, footer=REPORT_FOOTER):
     counters = {}
     cfg_hash_none = None
     strat = None
+    kinds_seen = []
+    notices_seen = set()
+    fields = {}
     for i, (c, rest) in enumerate(parsed):
         if c == "FOOTER":
             continue
@@ -204,6 +207,7 @@ def lint_report(text, footer=REPORT_FOOTER):
             if not eq:
                 add("schema_violation")
                 continue
+            fields[key] = val
             prob = sch.key_problem(key, val)
             if prob:
                 add(prob)
@@ -220,6 +224,8 @@ def lint_report(text, footer=REPORT_FOOTER):
         elif c == "NOTICE":
             if rest not in NOTICE_BY_TEXT:
                 add("schema_violation")
+            else:
+                notices_seen.add(NOTICE_BY_TEXT[rest])
         elif c == "ENGINE_DIAG":
             if not rest.isascii() or len(rest) > MAX_DIAG or not rest:
                 add("schema_violation")
@@ -230,6 +236,7 @@ def lint_report(text, footer=REPORT_FOOTER):
                 add("schema_violation")
                 continue
             kind = _engine_line(rest, counters)
+            kinds_seen.append(kind)
             if kind is None:
                 add("schema_violation")
             elif kind.startswith("Verdict:"):
@@ -247,6 +254,31 @@ def lint_report(text, footer=REPORT_FOOTER):
         name, h = strat.group(1), strat.group(2)
         if h == "None" and name != "None":
             add("schema_violation")
+    # required structure: once engine output is present, the renderer's always-printed lines are mandatory
+    has_engine = any(k not in ("LIMITATION", None) for k in kinds_seen) or any(c == "ENGINE_DIAG" for c, _ in parsed)
+    if has_engine:
+        for need in ("Verdict:", "Strategy", "DATASET", "ENGINE_ID", "CONFIG_HASH"):
+            if kinds_seen.count(need) != 1:
+                add("schema_violation")
+    # required notices, derived from the report's own lines
+    need_n = set()
+    if "METRIC" in kinds_seen:
+        need_n.add("N6")
+    for k, v in fields.items():
+        if k.endswith(".volume_label"):
+            need_n.add("N11")
+        if k.endswith(".replay") and v == "equal_local":
+            need_n.add("N7")
+        if k.endswith(".archive_L1") and v == "ok":
+            need_n.add("N9")
+        if k.endswith(".cost_kind") and v == "assumed_cost_scenario":
+            need_n.add("N8")
+    if fields.get("report.channel") == "synthetic_test":
+        need_n.add("N12")
+    elif fields.get("report.channel") == "production" and "report.chronology_status" in fields:
+        need_n.add("N13" if fields["report.chronology_status"] == "anchored_before_first_scored_bar" else "N10")
+    if not need_n <= notices_seen:
+        add("schema_violation")
     seq = [k for k, _ in reasons]
     _check_reason_sequence(seq, verdict, add)
     _reconcile_r3(seq, counters, add)

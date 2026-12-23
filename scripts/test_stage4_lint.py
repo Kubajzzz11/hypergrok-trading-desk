@@ -204,7 +204,9 @@ class EngineBlock(unittest.TestCase):
         nr = "NO RESULT / INSUFFICIENT DATA"
         self.assertEqual(lint.lint_report(report(*engine_block(nr, [R2, R4], engine_hash="None"))), [])      # A1-a
         diag = ["ENGINE_DIAG Reason: simulation failed closed: x"]
-        txt = report(f"ENGINE Verdict: REJECTED", *diag, f"ENGINE {R4}", "ENGINE Strategy: None sha256 None")
+        txt = report("ENGINE Verdict: REJECTED", *diag, f"ENGINE {R4}", "ENGINE Strategy: None sha256 None",
+                     "ENGINE Dataset manifest sha256: None", f"ENGINE Engine {lint.ENGINE_VERSION} source sha256: None",
+                     "ENGINE Config sha256: None")
         self.assertEqual(lint.lint_report(txt), [])                                                          # A1-b
         self.assertIn("schema_violation", lint.lint_report(report(*engine_block("EXPLORATORY", [R2, R4]))))  # A1-c
         self.assertIn("schema_violation", lint.lint_report(report(*engine_block(nr, [R4, R1]))))             # A1-d
@@ -213,22 +215,22 @@ class EngineBlock(unittest.TestCase):
             report("ENGINE Verdict: REJECTED", *diag, f"ENGINE {R3}")))                                      # A1-e
 
     def test_a1_diag_placement(self):
-        t = report("ENGINE Verdict: EXPLORATORY", "ENGINE_DIAG Reason: simulation failed closed: x")
+        nr = "NO RESULT / INSUFFICIENT DATA"
+        t = report(*engine_block("EXPLORATORY"), "ENGINE_DIAG Reason: simulation failed closed: x")
         self.assertIn("engine_diag_misplaced", lint.lint_report(t))
-        t = report("ENGINE Verdict: NO RESULT / INSUFFICIENT DATA", "ENGINE_DIAG Reason: window problem")
+        t = report(*engine_block(nr), "ENGINE_DIAG Reason: window problem")
         self.assertEqual(lint.lint_report(t), [])
-        self.assertIn("schema_violation", lint.lint_report(
-            report("ENGINE Verdict: REJECTED", "ENGINE_DIAG " + "x" * 501)))
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block("REJECTED"), "ENGINE_DIAG " + "x" * 501)))
 
     def test_a2_identity_sentinels(self):
-        self.assertEqual(lint.lint_report(report("ENGINE Strategy: None sha256 None")), [])                  # absent
-        self.assertEqual(lint.lint_report(report(f"ENGINE Strategy: None sha256 {H}")), [])                  # named None
+        self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2], strategy="Strategy: None sha256 None"))), [])
+        self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2], strategy=f"Strategy: None sha256 {H}"))), [])
         self.assertIn("schema_violation", lint.lint_report(report("ENGINE Strategy: x sha256 None")))
         self.assertIn("schema_violation", lint.lint_report(report("ENGINE Config sha256: " + "A" * 64)))
         self.assertIn("schema_violation", lint.lint_report(report(f"ENGINE Engine {lint.ENGINE_VERSION} source sha256: none")))
         self.assertIn("schema_violation", lint.lint_report(report("ENGINE Config initial_equity: 5")))     # no hash seen
-        self.assertEqual(lint.lint_report(report("ENGINE Verdict: NO RESULT / INSUFFICIENT DATA", "ENGINE Config sha256: None",
-                                                "ENGINE_DIAG Config initial_equity: junk")), [])
+        self.assertEqual(lint.lint_report(report(*engine_block("NO RESULT / INSUFFICIENT DATA", [R1], cfg_hash="None",
+                                                               cfg_lines=False), "ENGINE_DIAG Config initial_equity: junk")), [])
         self.assertIn("schema_violation", lint.lint_report(
             report("ENGINE Config sha256: None", "ENGINE Config initial_equity: 5")))
 
@@ -279,6 +281,37 @@ class EngineBlock(unittest.TestCase):
         self.assertTrue(lint.decimal_equal("1E+3", "1000"))
         self.assertFalse(lint.decimal_equal("0.5000000000000000000000000000000000000000000000001", "0.5"))
         self.assertFalse(lint.decimal_equal("abc", "1"))
+
+    def test_required_structure_is_enforced(self):
+        full = engine_block(reasons=[R2])
+        self.assertEqual(lint.lint_report(report(*full)), [])
+        for needle in ("Verdict:", "Strategy:", "Dataset manifest", "source sha256", "Config sha256"):
+            part = [x for x in full if needle not in x]
+            self.assertIn("schema_violation", lint.lint_report(report(*part)), needle)
+        dup = full + [full[0]]
+        self.assertIn("schema_violation", lint.lint_report(report(*dup)))
+        # ENGINE_DIAG alone also needs the structure
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE_DIAG Reason: x")))
+
+    def test_required_notices_are_enforced(self):
+        n = lambda k: "NOTICE " + lint.NOTICES[k]  # noqa: E731
+        cases = [("FIELD run[ref].replay=equal_local", "N7"), ("FIELD run[ref].archive_L1=ok", "N9"),
+                 ("FIELD run[ref].volume_label=below_30", "N11"),
+                 ("FIELD run[sc1].cost_kind=assumed_cost_scenario", "N8"),
+                 ("FIELD report.channel=synthetic_test", "N12"),
+                 ("FIELD report.channel=production", None)]
+        for line, need in cases:
+            if need is None:
+                continue
+            self.assertIn("schema_violation", lint.lint_report(report(line)), line)
+            self.assertEqual(lint.lint_report(report(line, n(need))), [], line)
+        chron = "FIELD report.chronology_status=recorded_before_first_scored_bar_unverified"
+        prod = "FIELD report.channel=production"
+        self.assertIn("schema_violation", lint.lint_report(report(prod, chron)))
+        self.assertEqual(lint.lint_report(report(prod, chron, n("N10"))), [])
+        metric = "ENGINE completed_trades: 31"
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[R2]), metric)))
+        self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2]), metric, n("N6"))), [])
 
 
 if __name__ == "__main__":
