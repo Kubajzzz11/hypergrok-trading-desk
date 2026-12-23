@@ -160,6 +160,25 @@ class Objects(unittest.TestCase):
         p["cost_cases"][0]["funding_cash_flow"] = "modelled"
         self.assertIn("schema_violation", sch.validate_prereg(p)[0])
 
+    def test_exact_decimal_no_float_underflow(self):
+        tiny = "0." + "0" * 400 + "1"                                  # float(tiny) == 0.0; the exact value is > 0
+        p = prereg()
+        p["cost_cases"][0]["fee_bps"] = tiny                          # a non-zero fee is not a zero reference
+        self.assertEqual(sch.validate_prereg(p)[0], ["cost_kind_misuse"])
+        p = prereg()
+        sc = copy.deepcopy(p["cost_cases"][0])
+        sc.update(cost_case_id="sc1", cost_kind="assumed_cost_scenario", fee_status="unverified_assumed",
+                  slippage_status="assumed", fee_bps=tiny, slippage_bps="0")
+        p["cost_cases"].append(sc)                                    # non-zero scenario bps must be accepted
+        self.assertEqual(sch.validate_prereg(p)[0], [])
+        sc.update(fee_bps="0.000", slippage_bps="0.0")                # exact zeros are still zero
+        self.assertIn("cost_kind_misuse", sch.validate_prereg(p)[0])
+        p = prereg()
+        p["initial_equity"] = tiny                                    # positive, so valid
+        self.assertEqual(sch.validate_prereg(p)[0], [])
+        p["initial_equity"] = "0.000"
+        self.assertIn("schema_violation", sch.validate_prereg(p)[0])
+
     def test_prereg_slices_must_partition(self):
         for mutate in (lambda s: s[1].update(start_ms=s[1]["start_ms"] + 3600000),
                        lambda s: s[1].update(start_ms=s[1]["start_ms"] - 3600000),

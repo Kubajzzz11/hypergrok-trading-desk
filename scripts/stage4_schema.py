@@ -6,6 +6,7 @@ It computes no performance, no log returns and no statistics, and it makes no in
 consistency only; nothing here shows authenticity, first access, holdout secrecy, or trading validity.
 """
 import re
+from decimal import Decimal
 
 # ---- decisions fixed by the maintainer (docs/STAGE4_DECISIONS.md) ------------------------------------------
 ANCHOR_ENABLED = False                    # D38: anchors disabled until a separate decision and an audited verifier
@@ -283,13 +284,18 @@ def _bps_ok(v):
     return isinstance(v, str) and bool(re.match(r"^[0-9]+(\.[0-9]+)?$", v))
 
 
+def _dec(v):
+    """Exact Decimal of an already-validated plain fixed-point string (construction never rounds)."""
+    return Decimal(v)
+
+
 def validate_cost_case(c):
     codes = _closed(c, COST_CASE_SPEC)
     if codes:
         return codes
     if not (_bps_ok(c["fee_bps"]) and _bps_ok(c["slippage_bps"])):
         return ["schema_violation"]
-    zero = float(c["fee_bps"]) == 0 and float(c["slippage_bps"]) == 0
+    zero = _dec(c["fee_bps"]) == 0 and _dec(c["slippage_bps"]) == 0
     evid = c["fee_status"] == "evidence_backed"
     if (c["fee_evidence_ref"] is not None) != evid:
         return ["schema_violation"]
@@ -346,7 +352,7 @@ def validate_prereg(p):
         codes.append("schema_violation")
     elif (p["span_end_ms"] - p["span_start_ms"]) % p["interval_ms"] or p["span_start_ms"] % p["interval_ms"]:
         codes.append("schema_violation")
-    if not _bps_ok(p["initial_equity"]) or float(p["initial_equity"]) <= 0:
+    if not _bps_ok(p["initial_equity"]) or _dec(p["initial_equity"]) <= 0:
         codes.append("schema_violation")
     # cost cases
     cases = p["cost_cases"]
