@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/stage4_lint.py. Static source checks (ast / text, no import of engine code) and
+hand-built synthetic text only. No engine execution, data, network, replay or trading. Descriptive-only design:
+nothing here tests or implies inference, performance, authenticity or readiness."""
+import ast
+import os
+import re
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import stage4_lint as lint  # noqa: E402
+import stage4_schema as sch  # noqa: E402
+
+H = "a" * 64
+FOOT = lint.REPORT_FOOTER
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def assigned_literal(source, name):
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} not found")
+
+
+def report(*lines, footer=True):
+    out = list(lines)
+    if footer:
+        out.append("FOOTER " + FOOT)
+    return "\n".join(out)
+
+
+def engine_block(verdict="EXPLORATORY", reasons=(), strategy=f"Strategy: ema 1 sha256 {H}", engine_hash=H,
+                 cfg_hash=H, counters=None, cfg_lines=True):
+    lines = [f"ENGINE Verdict: {verdict}"] + [f"ENGINE {r}" for r in reasons]
+    lines += [f"ENGINE {strategy}", f"ENGINE Dataset manifest sha256: {H}",
+              f"ENGINE Engine {lint.ENGINE_VERSION} source sha256: {engine_hash}", f"ENGINE Config sha256: {cfg_hash}"]
+    if cfg_lines:
+        lines += ["ENGINE Config initial_equity: 10000"]
+    c = {k: 0 for k in lint.COUNTER_KEYS}
+    c.update(counters or {})
+    lines += [f"ENGINE Counter {k}: {v}" for k, v in sorted(c.items())]
+    return lines
+
+
+R2 = "Reason: 31 completed trades; PASS is unavailable in v1 and no out-of-sample split was evaluated"
+R1 = "Reason: 29 completed trades; at least 30 are required (G-6). Metrics are shown for transparency only"
+R4 = "Reason: engine source files are unreadable (OSError); G-7 identity cannot be recorded"
+R3 = "Reason: decision bar 12: stop level is not positive"
+
+
+class DriftGuards(unittest.TestCase):
+    """D1-D7: static drift guards against the engine and Stage 3 source text. Nothing is imported or run."""
+
+    def test_d1_footer_matches_engine_and_stage1_doc(self):
+        self.assertEqual(assigned_literal(read("scripts/backtest/engine.py"), "REPORT_FOOTER"), FOOT)
+        self.assertIn(f'"{FOOT}"', read("docs/STAGE1_DECISIONS.md"))
+
+    def test_d2_limitations_last_is_footer_prefix_with_period(self):
+        eng = assigned_literal(read("scripts/backtest/engine.py"), "LIMITATIONS")
+        self.assertEqual(tuple(eng), lint.LIMITATIONS)
+        self.assertEqual(lint.LIMITATIONS[-1][:-1] + ", and it is not a Risk PASS or trade approval.", FOOT)
+        self.assertNotEqual(lint.LIMITATIONS[-1], FOOT)
+
+    def test_d3_stale_markers_equal_stage3(self):
+        self.assertEqual(assigned_literal(read("scripts/stage3_run.py"), "STALE_G7_MARKERS"), lint.STALE_G7_MARKERS)
+        eng = read("scripts/backtest/engine.py")
+        hits = [x for x in lint.LIMITATIONS if lint.STALE_G7_MARKERS[0] in x]
+        self.assertEqual(len(hits), 1)
+        g7 = assigned_literal(eng, "G7_STATUS")
+        self.assertTrue(f"G-7: {g7}".startswith(lint.STALE_G7_MARKERS[1]))
+        for x in lint.ACCEPTED_LIMITATIONS:
+            self.assertFalse(any(m in x for m in lint.STALE_G7_MARKERS))
+
+    def test_d4_reject_call_sites_and_texts(self):
+        tree = ast.parse(read("scripts/backtest/engine.py"))
+        texts = []
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "reject"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"):
+                arg = node.args[1]
+                if isinstance(arg, ast.JoinedStr):
+                    texts.append((node.lineno, "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in arg.values)))
+                else:
+                    texts.append((node.lineno, arg.value))
+        texts = [t for _, t in sorted(texts)]
+        self.assertEqual(len(texts), 6)
+        fixed = [t for t in texts if "{}" not in t]
+        self.assertEqual(len(fixed), 5)
+        for rx, t in zip(lint.R3_RES[:5], fixed):
+            self.assertTrue(rx.match("Reason: decision bar 1: " + t), t)
+        dyn = [t for t in texts if "{}" in t][0]
+        self.assertEqual(dyn, "requested notional {} plus entry fee {} exceeds realised equity {}; no leverage and no resizing")
+        self.assertTrue(lint.R3_RES[5].match(
+            "Reason: decision bar 1: requested notional 1E+3 plus entry fee 0E-48 exceeds realised equity -0; "
+            "no leverage and no resizing"))
+
+    def test_d5_metric_and_counter_keys_and_sentinels(self):
+        src = read("scripts/backtest/engine.py")
+        keys = re.findall(r'^        \("([a-z0-9_]+)", ', src[src.index("metrics = ("):src.index("return metrics, open_pos")], re.M)
+        self.assertEqual(tuple(keys), lint.METRIC_KEYS)
+        counters = re.search(r"for name in \(([^)]*)\)\}", src, re.S).group(1)
+        names = tuple(re.findall(r'"([a-z_]+)"', counters))
+        self.assertEqual(names + ("rejection_reasons_recorded",), lint.COUNTER_KEYS)
+        ok = ["win_rate: None", "win_rate: 0.5", "largest_win_share_of_gross_profit: None", "folds: 1",
+              "oos_100_trade_threshold_evaluated: False", "funding_cash_flow: not modelled",
+              "realised_net_pnl: 1E+3", "gross_profit: 0E-48", "open_position_entry_fee: -0",
+              "max_drawdown_fraction: 0.0029940119760479041916167664670658682634730538922155"]
+        for line in ok:
+            k = line.split(":")[0]
+            self.assertTrue(lint.METRIC_LINE_RES[k].match(line), line)
+        bad = ["oos_100_trade_threshold_evaluated: True", "funding_cash_flow: 0", "folds: 2", "wins: None",
+               "gross_profit: None", "gross_profit: NaN", "gross_profit: Infinity"]
+        for line in bad:
+            self.assertIsNone(lint.METRIC_LINE_RES[line.split(":")[0]].match(line), line)
+
+    def test_d6_config_keys_match_engine(self):
+        src = read("scripts/backtest/engine.py")
+        for k in lint.CONFIG_KEYS:
+            self.assertIn(f'("{k}", config.', src)
+
+    def test_d7_prereg_hash_is_engine_path(self):
+        """The engine hashes json.dumps(_canonical(spec), sort_keys=True, separators=(',',':')) with SHA-256 of the
+        UTF-8 text. S4-1 defines no second implementation; it only checks this source text has not changed."""
+        src = read("scripts/backtest/engine.py")
+        self.assertIn('content = json.dumps(_canonical(spec), sort_keys=True, separators=(",", ":"))', src)
+        self.assertIn("spec_hash = _sha256(content)", src)
+
+    def test_engine_version_matches(self):
+        self.assertEqual(assigned_literal(read("scripts/backtest/engine.py"), "ENGINE_VERSION"), lint.ENGINE_VERSION)
+
+
+class FooterAndVocabulary(unittest.TestCase):
+    def test_valid_report_passes(self):
+        self.assertEqual(lint.lint_report(report("PROSE The candle interval is 1h.")), [])
+
+    def test_footer_must_be_last_exactly_once_and_byte_exact(self):
+        self.assertIn("footer_violation", lint.lint_report(report("PROSE x") + "\nPROSE after"))
+        self.assertIn("footer_violation", lint.lint_report(report("PROSE x", "FOOTER " + FOOT)))
+        for bad in (FOOT.lower(), FOOT + " ", FOOT.replace(",", ""), lint.LIMITATIONS[-1]):
+            self.assertIn("footer_violation", lint.lint_report("PROSE x\nFOOTER " + bad), bad)
+        self.assertIn("footer_violation", lint.lint_report("PROSE x"))
+
+    def test_footer_text_elsewhere_and_forbidden_claim_near_footer(self):
+        codes = lint.lint_report(report("PROSE This rule is profitable. " + FOOT))
+        self.assertIn("footer_violation", codes)
+        self.assertIn("forbidden_word", lint.lint_report(report("PROSE This rule is profitable.")))
+        self.assertIn("forbidden_word", lint.lint_report(report("PROSE The strategy passes")))
+        self.assertIn("footer_violation", lint.lint_report(report("ENGINE Limitation: " + FOOT)))
+
+    def test_line82_limitation_allowed_footer_duplicate_rejected(self):
+        self.assertEqual(lint.lint_report(report("ENGINE Limitation: " + lint.LIMITATIONS[-1])), [])
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE Limitation: " + lint.LIMITATIONS[0] + "x")))
+
+    def test_prose_vocabulary(self):
+        for bad in ("p_value", "P-Value", "pvalue", "p value", "p​value", "A 95% confidence interval",
+                    "net return", "gross", "sealed holdout", "it is verified", "statistically", "preregistered"):
+            self.assertIn("forbidden_word", lint.lint_report(report("PROSE " + bad)), bad)
+        for ok in ("The candle interval is 1h.", "map value", "network", "unrealised", "preregistration"):
+            self.assertEqual(lint.lint_report(report("PROSE " + ok)), [], ok)
+        self.assertIn("schema_violation", lint.lint_report(report("PROSE café а")))
+
+    def test_notices_exact_template_only(self):
+        for text in lint.NOTICES.values():
+            self.assertEqual(lint.lint_report(report("NOTICE " + text)), [])
+        self.assertIn("schema_violation", lint.lint_report(report("NOTICE " + lint.NOTICES["N8"] + " ")))
+        # N8 contains a forbidden word and must fail as PROSE while passing as NOTICE
+        self.assertIn("forbidden_word", lint.lint_report(report("PROSE " + lint.NOTICES["N8"])))
+
+    def test_class_prefix_required(self):
+        self.assertIn("schema_violation", lint.lint_report(report("hello")))
+        self.assertIn("schema_violation", lint.lint_report(7))
+
+    def test_field_lines(self):
+        self.assertEqual(lint.lint_report(report("FIELD report.data_status=S4_COMPLETE")), [])
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.data_status=bogus")))
+        self.assertIn("forbidden_field", lint.lint_report(report("FIELD p_value=0.01")))
+        self.assertIn("forbidden_field", lint.lint_report(report("FIELD run[ref].net_pnl=1")))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.local_durable=pass")))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].local_durable=pass")))
+        self.assertEqual(lint.lint_report(report("FIELD run[ref].local_durable=ok")), [])
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[gross].fee_bps=0")))
+        self.assertIn("forbidden_token", lint.lint_report(report("FIELD report.reason_codes=S4_INCONCLUSIVE")))
+        self.assertEqual(lint.lint_report(report("FIELD run[ref].l2.open_position_unrealised_usd=unavailable(no_open_position)")), [])
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=1E-7")))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=None")))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=-0")))
+
+
+class EngineBlock(unittest.TestCase):
+    def test_r2_exploratory_passes_and_other_pass_text_fails(self):
+        self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2]))), [])
+        bad = "Reason: 31 completed trades; the rule PASS is confirmed"
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[bad]))))
+
+    def test_a1_r4_sequences(self):
+        nr = "NO RESULT / INSUFFICIENT DATA"
+        self.assertEqual(lint.lint_report(report(*engine_block(nr, [R2, R4], engine_hash="None"))), [])      # A1-a
+        diag = ["ENGINE_DIAG Reason: simulation failed closed: x"]
+        txt = report(f"ENGINE Verdict: REJECTED", *diag, f"ENGINE {R4}", "ENGINE Strategy: None sha256 None")
+        self.assertEqual(lint.lint_report(txt), [])                                                          # A1-b
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block("EXPLORATORY", [R2, R4]))))  # A1-c
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(nr, [R4, R1]))))             # A1-d
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(nr, [R1, R4, R4]))))
+        self.assertIn("schema_violation", lint.lint_report(
+            report("ENGINE Verdict: REJECTED", *diag, f"ENGINE {R3}")))                                      # A1-e
+
+    def test_a1_diag_placement(self):
+        t = report("ENGINE Verdict: EXPLORATORY", "ENGINE_DIAG Reason: simulation failed closed: x")
+        self.assertIn("engine_diag_misplaced", lint.lint_report(t))
+        t = report("ENGINE Verdict: NO RESULT / INSUFFICIENT DATA", "ENGINE_DIAG Reason: window problem")
+        self.assertEqual(lint.lint_report(t), [])
+        self.assertIn("schema_violation", lint.lint_report(
+            report("ENGINE Verdict: REJECTED", "ENGINE_DIAG " + "x" * 501)))
+
+    def test_a2_identity_sentinels(self):
+        self.assertEqual(lint.lint_report(report("ENGINE Strategy: None sha256 None")), [])                  # absent
+        self.assertEqual(lint.lint_report(report(f"ENGINE Strategy: None sha256 {H}")), [])                  # named None
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE Strategy: x sha256 None")))
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE Config sha256: " + "A" * 64)))
+        self.assertIn("schema_violation", lint.lint_report(report(f"ENGINE Engine {lint.ENGINE_VERSION} source sha256: none")))
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE Config initial_equity: 5")))     # no hash seen
+        self.assertEqual(lint.lint_report(report("ENGINE Verdict: NO RESULT / INSUFFICIENT DATA", "ENGINE Config sha256: None",
+                                                "ENGINE_DIAG Config initial_equity: junk")), [])
+        self.assertIn("schema_violation", lint.lint_report(
+            report("ENGINE Config sha256: None", "ENGINE Config initial_equity: 5")))
+
+    def test_a5_r3_reconciliation(self):
+        ok = engine_block(reasons=[R2, R3, R3], counters={"entries_rejected": 2, "rejection_reasons_recorded": 2})
+        self.assertEqual(lint.lint_report(report(*ok)), [])
+        many = engine_block(reasons=[R2] + [R3] * 20, counters={"entries_rejected": 25, "rejection_reasons_recorded": 25})
+        self.assertEqual(lint.lint_report(report(*many)), [])
+        for n in (19, 21):
+            bad = engine_block(reasons=[R2] + [R3] * n, counters={"entries_rejected": 25, "rejection_reasons_recorded": 25})
+            self.assertIn("provenance_contradiction", lint.lint_report(report(*bad)))
+        bad = engine_block(reasons=[R2, R3], counters={"entries_rejected": 2, "rejection_reasons_recorded": 1})
+        self.assertIn("provenance_contradiction", lint.lint_report(report(*bad)))
+        bad = engine_block(reasons=[R2, R3], counters={})
+        self.assertIn("provenance_contradiction", lint.lint_report(report(*bad)))
+
+    def test_a6_r3_closed_templates(self):
+        texts = ["stop distance is unavailable or not positive", "stop level is not positive",
+                 "take-profit distance is unavailable or not positive", "take-profit level is not positive",
+                 "requested notional is not positive (equity exhausted)"]
+        for idx, t in zip(("1", "123456789012"), texts[:2]):
+            self.assertTrue(any(r.match(f"Reason: decision bar {idx}: {t}") for r in lint.R3_RES))
+        for t in texts:
+            self.assertTrue(any(r.match(f"Reason: decision bar 3: {t}") for r in lint.R3_RES), t)
+        long_dec = "1." + "9" * 49
+        line = (f"Reason: decision bar 7: requested notional {long_dec}E+999999 plus entry fee {long_dec} exceeds "
+                f"realised equity -{long_dec}; no leverage and no resizing")
+        self.assertGreater(len(line), 200)
+        self.assertTrue(lint.R3_RES[5].match(line))
+        for bad in (line + " extra", "Reason: decision bar 7: requested notional NaN plus entry fee 1 exceeds realised equity 1; no leverage and no resizing",
+                    "Reason: decision bar 7: a seventh template", "Reason: decision bar 7: stop level is not positiveé",
+                    "Reason: decision bar 1234567890123: stop level is not positive"):
+            self.assertFalse(any(r.match(bad) for r in lint.R3_RES), bad)
+
+    def test_stale_g7_removed_before_classification(self):
+        stale_lim = "Limitation: " + lint.LIMITATIONS[9]
+        stale_line = "G-7: run evidence returned in memory only; durable run-directory storage and the engine git commit are a follow-up requirement"
+        kept = lint.strip_engine_block([stale_lim, "Limitation: " + lint.LIMITATIONS[0], stale_line, FOOT])
+        self.assertEqual(kept, ["Limitation: " + lint.LIMITATIONS[0]])
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE " + stale_line)))
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE " + stale_lim)))
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE G-7: run evidence stored")))
+        self.assertFalse(any(m in x for x in lint.ACCEPTED_LIMITATIONS for m in lint.STALE_G7_MARKERS))
+
+    def test_a7_decimal_numeric_equality(self):
+        self.assertTrue(lint.decimal_equal("1E-7", "0.0000001"))
+        self.assertTrue(lint.decimal_equal("-0", "0"))
+        self.assertTrue(lint.decimal_equal("1E+3", "1000"))
+        self.assertFalse(lint.decimal_equal("0.5000000000000000000000000000000000000000000000001", "0.5"))
+        self.assertFalse(lint.decimal_equal("abc", "1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
