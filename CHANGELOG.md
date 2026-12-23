@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
++ Add the Stage 4 decision record, `docs/STAGE4_DECISIONS.md`: a descriptive-only, offline evaluation design with anchors disabled and no inference. Documentation only; it enables no data collection, replay, backtest or trading.
+
 ## 1.11.1 - 2026-12-20
 
 + While an entry is still resting, Hyperliquid lists its attached stop before the stop is active. HyperGrok now excludes that stop when checking protection after a partial fill.
