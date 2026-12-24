@@ -64,3 +64,45 @@ Synthetic fixtures only. No data, network, broker or credential was used. Every 
 - L4: split-free symbols build history incrementally, value-identical to `split_adjusted_closes` (equivalence test with splits, gaps, late listings and a start date). A symbol with a split falls back to the reference function.
 - L6: dividends are price-only for signals and paid to cash by the simulator, so signal returns understate total return. A total-return signal would be a new strategy version.
 - L7: a start date in mid-month, with earlier bars supplied, does not rebalance on that date. The first rebalance is the next month's first session, because history before `start` still counts for the first-session rule. Without earlier bars, the first date counts as a first session (insufficient history, so all cash).
+
+## Experiment protocol: benchmark and ablation harness (`research/experiment.py`, `experiment_v1`)
+
+Preparation only. Synthetic fixtures validate mechanics (fairness, reconciliation, identity, holdout handling). They say nothing about profitability, and no number the harness prints is evidence of an edge. No data, network, broker or credential was used, and nothing is tuned, searched or ranked.
+
+### Predeclared strategies (fixed order, fixed ids and versions)
+1. `equal_weight_hold` / `equal_weight_hold_v1`: the existing `paper_sim.equal_weight_hold`, 1/N on the first decision, then no order.
+2. `momentum_top3_equal_nofilter` / `..._v1` (new): 12-1 momentum, long-only, top 3, no SMA filter.
+3. `momentum_top3_equal_sma200` / `..._v1` (new): the same plus the SMA200 trend filter.
+4. `momentum_trend_v1` / `momentum_trend_v1.1`: the frozen candidate, unmodified (inverse-vol sizing, 40% per-asset cap). A test checks that its log and diagnostics digests equal `momentum_trend.run_candidate`.
+
+Strategies 2 and 3 reuse `momentum_trend.features`, `data_quality` and `is_first_session` and the candidate's frozen parameters (253-close window, monthly first-session rebalance, 3 positions). Eligibility: complete data window and momentum > 0. Strategy 3 also needs close > SMA200. Weights: every selected symbol gets floor(1/3, 1e-8) = 0.33333333, and with fewer than three qualifiers the remainder stays cash (not redistributed), as in v1.1. The volatility requirement is not applied because volatility is not used for sizing. So 2 vs 3 isolates the SMA filter, and 3 vs 4 isolates the sizing rule (equal 1/3 vs inverse-vol with cap), apart from the v1.1 `vol_zero` exclusion. Strategy 1 is a different kind of baseline (no signal, no rebalance). Comparisons are descriptive; no strategy is a tuned variant of another.
+
+### Fairness guarantees
+- One shared `bars`, sorted universe, initial cash, optional start/end and caller-supplied cost ladder for every run. The harness recomputes the expected calendar from the bars and rejects (`FairnessError`) any run whose dates, initial cash or stored costs differ, and any run during which the input bars changed (bars digest before and after).
+- The cost ladder is an explicit `{name: Costs}` argument. Nothing is assumed about realistic costs. Tests use a zero and a nonzero synthetic scenario only.
+- Every run goes through `evaluate.reconcile(bars, result, costs)` (`evaluate_v3`). One failure raises `ReconcileError` and no result is returned (fail closed).
+- Ordering never matters: bars, scenarios and specs are sorted. Results are ordered by (strategy id, scenario name), never by performance.
+
+### Metrics (`period_metrics`, all from the simulator logs, Decimal)
+- `net_return` = equity(last)/reference - 1, after fees, spread and slippage. `max_drawdown_close_sampled`: running peak starts at the reference equity, sampled at closes.
+- `fees_paid` = sum of explicit fees. `price_impact_cost` = sum(shares x |fill price - ref_open|), the spread and slippage paid versus the open (exact from the log).
+- `fills`, `buys`, `sells`, `partial_fills`, `buy_unaffordable`, `skipped_missing_bar`, `final_decisions_not_filled`.
+- `notional_traded` = sum(shares x fill price), both sides. `turnover_two_sided_vs_mean_equity` = notional / mean close equity of the period (halve for one-way).
+- Exposure = 1 - cash_weight per close snapshot: mean, min, max, sessions fully in cash; holdings count mean and max. If a snapshot has a null cash weight these are `None` with a reason, not approximated.
+- Not computed, and labelled in `unavailable_metrics`: `gross_return`, `annualized_return`, `risk_adjusted_ratios`, `benchmark_relative`, `per_trade_pnl`, `intraday_drawdown`, `total_return_with_dividend_signals`. Reason: the logs or conventions needed do not exist, and no proxy was invented.
+
+### Partitions and holdout safeguards
+- Chronological, contiguous train / validation / holdout blocks of the effective run calendar (default 0.5 / 0.25 / 0.25, caller-overridable, never shuffled, each non-empty). Each (strategy, scenario) is one continuous run. A period's metrics are a slice of it, starting from the prior period's closing equity, so the period returns chain to the full-range return (tested).
+- Results put train and validation under `development`, and the holdout and full range under `report_only`. `development_view(result)` drops everything holdout-dependent. The module has no ranking, selection, tuning or optimisation function (a test inspects its public names and the `run_experiment` signature), and strategy specs are fixed inputs that nothing feeds back into.
+- Development metrics do not depend on holdout bars (tested by rewriting every holdout price and comparing). The holdout bars change the experiment identity, not the development numbers.
+- Point-in-time: every strategy call goes through a guard that rejects any history that is not strictly ascending and dated at or before the decision date (`LookAheadError`). Automatically, for each strategy, the decisions through the validation end are re-run on bars truncated there and must be identical. Limits: the guard and truncation check see the simulator's inputs only. A strategy that reads data through a global or closure is not detectable here. A one-session value leak shows only in decisions within that horizon of the cut (a rebalance date for the monthly rules). Predeclared strategies are reviewed code, and `test_experiment_partitions.py` also checks each of them against truncated bars directly.
+
+### Identity
+`experiment_sha256` = canonical hash of: simulator, evaluator and experiment schema versions, bars digest, sorted universe, initial cash, requested and effective range, partition fractions and period bounds, cost ladder, strategy ids/versions/parameters, and every run's `run_sha256`. Each `run_sha256` binds the same inputs plus that run's diagnostics digest and simulator log digest. Decimal spelling and input ordering do not change it (tested), and any change to a bar (including an unheld dividend), cash, a cost, a name, a range, a partition, a version or a parameter does.
+
+### Limitations
+- Synthetic fixtures only. Real-data behaviour, costs, survivorship and listing-history limits (see Data quality above) are unchanged and unresolved.
+- Period metrics from a single continuous run depend on the path before the period (positions carry over). They are not independent samples.
+- With the default fractions and a short calendar the train block can be entirely warm-up (all cash). That is a property of the 253-close window, not a result.
+- No annualisation, risk-adjusted or benchmark-relative figure exists. Comparing strategies still needs a separate, pre-registered decision rule that this harness does not provide.
+- The harness does not prove the evaluator's own rule is right (see the `reconcile` limits above).
