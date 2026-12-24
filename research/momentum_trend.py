@@ -126,14 +126,14 @@ class MomentumTrendV1:
         exposure = sum(weights.values(), Decimal(0))
         for s in self.symbols:
             w, prev, f = weights.get(s, Decimal(0)), self._prev[s], feats[s]
-            if prev == 0 and w > 0:
-                action = "BUY"
-            elif prev > 0 and w == 0:
-                action = "SELL"
-            elif prev > 0:
-                action = "HOLD"      # still held; target weight may have been resized
+            if w > prev:
+                action = "BUY"       # opening or increasing the target weight
+            elif w < prev:
+                action = "SELL"      # reducing or closing the target weight
+            elif w > 0:
+                action = "HOLD"      # target weight unchanged and held
             else:
-                action = "NO_TRADE"  # not held before, not selected now
+                action = "NO_TRADE"  # zero before and zero now
             self.diagnostics.append({
                 "strategy": STRATEGY_ID, "date": date, "rebalance": True, "symbol": s,
                 "momentum": f and f["momentum"], "close": f and f["close"], "sma": f and f["sma"],

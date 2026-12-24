@@ -216,6 +216,27 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(s4(R1, hist(down, R1)), {})
         self.assertEqual({r["action"] for r in rows(s4, R1)}, {"NO_TRADE"})
 
+    def test_action_semantics_against_previous_target_weight(self):
+        up = {"A": path("0.003", "0.005"), "C": path("-0.002", "0.005")}
+        probe = mt.MomentumTrendV1(["A", "C"])
+        w = probe(R1, hist(up, R1))["A"]
+        self.assertGreater(w, 0)
+
+        def act(prev_a, data=up):
+            s = mt.MomentumTrendV1(["A", "C"])
+            s._prev = {"A": D(prev_a), "C": D(0)}   # synthetic previous target
+            s(R1, hist(data, R1))
+            return {r["symbol"]: r["action"] for r in rows(s, R1)}
+
+        self.assertEqual(act(0)["A"], "BUY")                      # open
+        self.assertEqual(act(w / 2)["A"], "BUY")                  # increase
+        self.assertEqual(act(w + D("0.1"))["A"], "SELL")          # decrease
+        self.assertEqual(act(w)["A"], "HOLD")                     # unchanged and held
+        down = {"A": path("-0.002", "0.005"), "C": up["C"]}
+        self.assertEqual(act(w, down)["A"], "SELL")               # close
+        self.assertEqual(act(0, down), {"A": "NO_TRADE", "C": "NO_TRADE"})  # never held, unselected
+        self.assertEqual(act(w)["C"], "NO_TRADE")                 # unselected, zero before and now
+
     def test_insufficient_history_and_missing_symbol(self):
         d = DATES[251]                                                   # only 252 sessions of history
         s = mt.MomentumTrendV1(["A"])

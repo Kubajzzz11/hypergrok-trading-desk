@@ -36,7 +36,7 @@ lookback 252, skip 21, SMA 200, vol window 20, max positions 3, per-asset cap 0.
 
 Each rebalance writes one row per universe symbol: date, symbol, momentum, close, SMA, trend status, volatility, eligibility reason, rank, selected, previous and target weight, action, exposure and cash weight. Each non-rebalance date writes one `HOLD` row (`non_rebalance_day`).
 
-Actions are relative to the strategy's own previous target: BUY (0 to positive), SELL (positive to 0), HOLD (still held, weight possibly resized), NO_TRADE (not held, not selected). They are not realised fills. A skipped or unaffordable fill can make realised holdings differ.
+Actions compare the new target weight with the strategy's own previous target weight: BUY when target > previous (opening or increasing), SELL when target < previous (reducing or closing), HOLD when target == previous > 0, NO_TRADE when both are zero. A non-rebalance date writes a single HOLD row (no order, `None`). They are not realised fills. A skipped or unaffordable fill can make realised holdings differ.
 
 `diagnostics_sha256` hashes the strategy id, parameters and all rows. `candidate_sha256` binds it to the simulator's `log_sha256`. The simulator's own API and log hash are unchanged.
 
