@@ -199,6 +199,7 @@ def lint_report(text, footer=REPORT_FOOTER):
     kinds_seen = []
     notices_seen = set()
     fields = {}
+    field_counts = {}
     for i, (c, rest) in enumerate(parsed):
         if c == "FOOTER":
             continue
@@ -207,6 +208,7 @@ def lint_report(text, footer=REPORT_FOOTER):
             if not eq:
                 add("schema_violation")
                 continue
+            field_counts[key] = field_counts.get(key, 0) + 1
             fields[key] = val
             prob = sch.key_problem(key, val)
             if prob:
@@ -273,9 +275,22 @@ def lint_report(text, footer=REPORT_FOOTER):
             need_n.add("N9")
         if k.endswith(".cost_kind") and v == "assumed_cost_scenario":
             need_n.add("N8")
-    if fields.get("report.channel") == "synthetic_test":
+    # mandatory report header: any report carrying FIELD lines needs exactly one valid channel; production needs
+    # exactly one chronology_status (never the synthetic-only value); synthetic may only carry the synthetic value
+    channel = fields.get("report.channel")
+    if fields:
+        if field_counts.get("report.channel") != 1 or channel not in sch.CHANNELS:
+            add("schema_violation")
+        elif channel == "production":
+            if field_counts.get("report.chronology_status") != 1 or fields["report.chronology_status"] not in sch.CHRONOLOGY:
+                add("schema_violation")
+            elif fields["report.chronology_status"] == "not_applicable_synthetic":
+                add("channel_mismatch")
+        elif "report.chronology_status" in fields and fields["report.chronology_status"] != "not_applicable_synthetic":
+            add("channel_mismatch")
+    if channel == "synthetic_test":
         need_n.add("N12")
-    elif fields.get("report.channel") == "production" and "report.chronology_status" in fields:
+    elif channel == "production" and fields.get("report.chronology_status") in sch.CHRONOLOGY:
         need_n.add("N13" if fields["report.chronology_status"] == "anchored_before_first_scored_bar" else "N10")
     if not need_n <= notices_seen:
         add("schema_violation")

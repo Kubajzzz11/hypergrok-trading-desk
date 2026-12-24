@@ -179,19 +179,20 @@ class FooterAndVocabulary(unittest.TestCase):
         self.assertIn("schema_violation", lint.lint_report(7))
 
     def test_field_lines(self):
-        self.assertEqual(lint.lint_report(report("FIELD report.data_status=S4_COMPLETE")), [])
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.data_status=bogus")))
-        self.assertIn("forbidden_field", lint.lint_report(report("FIELD p_value=0.01")))
-        self.assertIn("forbidden_field", lint.lint_report(report("FIELD run[ref].net_pnl=1")))
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.local_durable=pass")))
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].local_durable=pass")))
-        self.assertEqual(lint.lint_report(report("FIELD run[ref].local_durable=ok")), [])
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[gross].fee_bps=0")))
-        self.assertIn("forbidden_token", lint.lint_report(report("FIELD report.reason_codes=S4_INCONCLUSIVE")))
-        self.assertEqual(lint.lint_report(report("FIELD run[ref].l2.open_position_unrealised_usd=unavailable(no_open_position)")), [])
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=1E-7")))
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=None")))
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD run[ref].l2.win_rate=-0")))
+        rep = lambda *ls: report("FIELD report.channel=synthetic_test", "NOTICE " + lint.NOTICES["N12"], *ls)  # noqa: E731
+        self.assertEqual(lint.lint_report(rep("FIELD report.data_status=S4_COMPLETE")), [])
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD report.data_status=bogus")))
+        self.assertIn("forbidden_field", lint.lint_report(rep("FIELD p_value=0.01")))
+        self.assertIn("forbidden_field", lint.lint_report(rep("FIELD run[ref].net_pnl=1")))
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD report.local_durable=pass")))
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD run[ref].local_durable=pass")))
+        self.assertEqual(lint.lint_report(rep("FIELD run[ref].local_durable=ok")), [])
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD run[gross].fee_bps=0")))
+        self.assertIn("forbidden_token", lint.lint_report(rep("FIELD report.reason_codes=S4_INCONCLUSIVE")))
+        self.assertEqual(lint.lint_report(rep("FIELD run[ref].l2.open_position_unrealised_usd=unavailable(no_open_position)")), [])
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD run[ref].l2.win_rate=1E-7")))
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD run[ref].l2.win_rate=None")))
+        self.assertIn("schema_violation", lint.lint_report(rep("FIELD run[ref].l2.win_rate=-0")))
 
 
 class EngineBlock(unittest.TestCase):
@@ -303,15 +304,54 @@ class EngineBlock(unittest.TestCase):
         for line, need in cases:
             if need is None:
                 continue
-            self.assertIn("schema_violation", lint.lint_report(report(line)), line)
-            self.assertEqual(lint.lint_report(report(line, n(need))), [], line)
+            hdr = [] if "report.channel" in line else ["FIELD report.channel=synthetic_test", n("N12")]
+            self.assertIn("schema_violation", lint.lint_report(report(*hdr, line)), line)
+            self.assertEqual(lint.lint_report(report(*hdr, line, n(need))), [], line)
         chron = "FIELD report.chronology_status=recorded_before_first_scored_bar_unverified"
         prod = "FIELD report.channel=production"
         self.assertIn("schema_violation", lint.lint_report(report(prod, chron)))
+        anch = "FIELD report.chronology_status=anchored_before_first_scored_bar"
+        self.assertIn("schema_violation", lint.lint_report(report(prod, anch, n("N10"))))
+        self.assertIn("schema_violation", lint.lint_report(report(prod, anch)))
+        self.assertEqual(lint.lint_report(report(prod, anch, n("N13"))), [])
         self.assertEqual(lint.lint_report(report(prod, chron, n("N10"))), [])
         metric = "ENGINE completed_trades: 31"
         self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[R2]), metric)))
         self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2]), metric, n("N6"))), [])
+
+    def test_mandatory_header_fields(self):
+        n = lambda k: "NOTICE " + lint.NOTICES[k]  # noqa: E731
+        prod = "FIELD report.channel=production"
+        syn = "FIELD report.channel=synthetic_test"
+        chron = "FIELD report.chronology_status=not_recorded"
+        # FIELD lines without a channel
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.data_status=S4_COMPLETE")))
+        # duplicate or invalid channel
+        self.assertIn("schema_violation", lint.lint_report(report(prod, prod, chron, n("N10"))))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.channel=other")))
+        # production without / with duplicate chronology_status
+        self.assertIn("schema_violation", lint.lint_report(report(prod, n("N10"))))
+        self.assertIn("schema_violation", lint.lint_report(report(prod, chron, chron, n("N10"))))
+        # synthetic-only chronology value in production, and production values in synthetic
+        bad = "FIELD report.chronology_status=not_applicable_synthetic"
+        self.assertIn("channel_mismatch", lint.lint_report(report(prod, bad, n("N10"))))
+        self.assertIn("channel_mismatch", lint.lint_report(report(syn, chron, n("N12"))))
+        # valid forms
+        self.assertEqual(lint.lint_report(report(prod, chron, n("N10"))), [])
+        self.assertEqual(lint.lint_report(report(syn, n("N12"))), [])
+        self.assertEqual(lint.lint_report(report(syn, bad, n("N12"))), [])
+
+    def test_incomplete_reports_and_unknown_verdict(self):
+        full = engine_block(reasons=[R2])
+        # engine block without a verdict, or with an unknown verdict token, is refused
+        self.assertIn("schema_violation", lint.lint_report(report(*full[1:])))
+        unknown = ["ENGINE Verdict: PASS"] + full[1:]
+        self.assertIn("schema_violation", lint.lint_report(report(*unknown)))
+        # two verdict lines
+        self.assertIn("schema_violation", lint.lint_report(report(full[0], *full)))
+        # a diagnostic-only report with no engine block at all is refused
+        self.assertIn("schema_violation", lint.lint_report(report("ENGINE_DIAG Reason: x")))
+        self.assertEqual(lint.lint_report(report(*full)), [])
 
 
 if __name__ == "__main__":
