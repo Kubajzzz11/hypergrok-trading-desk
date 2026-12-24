@@ -40,7 +40,6 @@ class PlannerTest(unittest.TestCase):
         bad = [
             [sl(1, E + H, E + H)],                                  # zero duration
             [sl(1, E + 2 * H, E + H)],                              # negative
-            [sl(1, E, E + H), sl(2, E + 2 * H, E + 3 * H)],         # gap
             [sl(1, E, E + 2 * H), sl(2, E + H, E + 3 * H)],         # overlap between slices
             [sl(2, E + H, E + 2 * H), sl(1, E, E + H)],             # unsorted
             [sl(1, E, E + H), sl(1, E + H, E + 2 * H)],             # duplicate id
@@ -48,6 +47,12 @@ class PlannerTest(unittest.TestCase):
         for case in bad:
             r = pl.plan_slices(case)
             self.assertFalse(r["ok"]); self.assertIn("schema_violation", r["codes"])
+
+    def test_chronological_gap_is_accepted(self):
+        r = pl.plan_slices([sl(1, E, E + H), sl(2, E + 2 * H, E + 3 * H)])
+        self.assertTrue(r["ok"]); self.assertEqual(r["codes"], []); self.assertEqual(len(r["slices"]), 2)
+        r = pl.plan_slices([sl(1, E, E + H), sl(2, E + H, E + 2 * H)])      # touching still fine
+        self.assertTrue(r["ok"])
 
     def test_malformed_inputs_fail_closed(self):
         bad = [None, [], "x", [None], [{}], [{"slice_id": "bad", "start_ms": E, "end_ms": E + H}],

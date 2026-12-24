@@ -4,8 +4,8 @@ spent-history register. No I/O, no engine import, no data. Slices are reporting 
 train/validation/test). It plans no holdout, warm-up, trade counts, slice sizes or other thresholds.
 
 Return values are implementation details, not protocol tokens: a dict {"ok": bool, "codes": [...], "slices": [...]}.
-Failure codes are existing S4-1 INVALID-scope codes only: schema_violation (malformed input, bad chronology, gap,
-overlap between slices, ambiguous boundary) and spent_overlap (a slice overlaps a spent interval)."""
+Failure codes are existing S4-1 INVALID-scope codes only: schema_violation (malformed input, bad chronology,
+overlap or unsorted slices) and spent_overlap (a slice overlaps a spent interval)."""
 import stage4_schema as sch
 
 # Half-open [start_ms, end_ms) Stage 3 collected window, from scripts/stage3_evidence.py PINNED (the approved plan;
@@ -34,8 +34,8 @@ def _spent_list(spent):
 
 
 def plan_slices(slices, spent_intervals=None, interval_ms=None):
-    """Validate reporting slices: list of {"slice_id", "start_ms", "end_ms"}. Must be sorted, contiguous
-    (no gap, no overlap), half-open with positive duration. Any overlap with a spent interval fails."""
+    """Validate reporting slices: list of {"slice_id", "start_ms", "end_ms"}. Must be chronologically sorted
+    and non-overlapping (gaps between slices are allowed), half-open with positive duration. Any overlap with a spent interval fails."""
     codes = []
 
     def fail(code):
@@ -67,7 +67,7 @@ def plan_slices(slices, spent_intervals=None, interval_ms=None):
         if any(s["start_ms"] % interval_ms or s["end_ms"] % interval_ms for s in slices):
             fail("schema_violation")
     for a, b in zip(slices, slices[1:]):
-        if b["start_ms"] != a["end_ms"]:      # gap, overlap or unsorted: ambiguous boundary
+        if b["start_ms"] < a["end_ms"]:       # overlap or unsorted (a chronological gap is allowed)
             fail("schema_violation")
     if spent is not None:
         for s in slices:
