@@ -25,7 +25,65 @@ class ReconcileError(ExperimentError):
 
 
 class FairnessError(ExperimentError):
-    """Runs were not made on identical dates, initial cash and costs."""
+    """Runs were not made on identical bars, dates, initial cash and costs."""
+
+
+class LookAheadError(ExperimentError):
+    """A strategy was given, or its decisions depend on, data dated after the decision date."""
+
+
+PARTITION_NAMES = ("train", "validation", "holdout")
+DEFAULT_FRACTIONS = ("0.5", "0.25", "0.25")
+
+
+def partition_dates(dates, fractions=DEFAULT_FRACTIONS):
+    """Contiguous chronological {train, validation, holdout} date lists. Never shuffled; every part is non-empty."""
+    fr = [ps.D(f) for f in fractions]
+    if len(fr) != 3 or any(not f.is_finite() or f <= 0 for f in fr) or sum(fr) != 1:
+        raise ExperimentError("partition_fractions must be three positive fractions summing to 1")
+    with localcontext() as ctx:
+        ctx.prec = 50
+        parts = ps.chronological_split(sorted(set(dates)), fr)
+    if any(not p for p in parts):
+        raise ExperimentError("a partition would be empty: too few sessions for these fractions")
+    return dict(zip(PARTITION_NAMES, parts))
+
+
+class _PointInTime:
+    """Transparent wrapper: rejects any history that is not strictly ascending and dated at or before the decision."""
+
+    def __init__(self, inner, name):
+        self.inner, self.name = inner, name
+
+    def __getattr__(self, attr):
+        return getattr(self.inner, attr)
+
+    def __call__(self, date, history):
+        for s, series in history.items():
+            dates = [d for d, _ in series]
+            if any(d > date for d in dates) or any(a >= b for a, b in zip(dates, dates[1:])):
+                raise LookAheadError(f"{self.name}: history for {s} is not strictly ascending and <= {date}")
+        return self.inner(date, history)
+
+
+def check_point_in_time(spec, bars, initial_cash, probe_date, costs=None, full_decisions=None, start=None):
+    """Raise LookAheadError unless every decision dated <= probe_date is unchanged when all later bars are removed.
+
+    Detects dependence on bars after `probe_date` that flows through the simulator's inputs (for example a history
+    value leak). It cannot see a strategy that reads data through a side channel such as a global or a closure, and a
+    one-session leak only shows on decisions within that horizon of `probe_date` (a rebalance date for monthly rules).
+    """
+    costs = costs or ps.Costs()
+    universe = sorted(bars)
+    if full_decisions is None:
+        full_decisions = ps.run(bars, _PointInTime(spec.factory(list(universe)), spec.id), initial_cash,
+                                costs, start)["decisions"]
+    cut = {s: {d: b for d, b in series.items() if d <= probe_date} for s, series in bars.items()}
+    part = ps.run(cut, _PointInTime(spec.factory(list(universe)), spec.id), initial_cash, costs,
+                  start)["decisions"]
+    full = [(d["date"], d["weights"]) for d in full_decisions if d["date"] <= probe_date]
+    if full != [(d["date"], d["weights"]) for d in part]:
+        raise LookAheadError(f"{spec.id}: decisions through {probe_date} change when later bars are removed")
 
 
 @dataclass(frozen=True)
@@ -150,6 +208,23 @@ UNAVAILABLE_METRICS = {
 }
 
 
+def canonical_fraction(f):
+    return ps.canonical_decimal(ps.D(f))
+
+
+def development_view(result):
+    """The result without the holdout and full-range sections: all that any model-selection code may look at.
+
+    This module never ranks or selects. The view exists so a caller can hand off train/validation numbers without
+    the holdout travelling with them.
+    """
+    keep = ("strategy_id", "strategy_version", "cost_scenario", "run_sha256", "reconciled", "development")
+    return {"schema_version": result["schema_version"],
+            "partitions": {n: result["partitions"][n] for n in ("train", "validation")},
+            "runs": [{k: r[k] for k in keep} for r in result["runs"]],
+            "unavailable_metrics": result["unavailable_metrics"], "notice": result["notice"]}
+
+
 def _count(rows, key, value):
     return sum(1 for r in rows if r.get(key) == value)
 
@@ -253,13 +328,19 @@ def _identity_range(start, end, dates):
             "effective": {"first": dates[0], "last": dates[-1], "sessions": len(dates)}}
 
 
-def run_experiment(bars, initial_cash, cost_scenarios, specs=None, start=None, end=None):
+def run_experiment(bars, initial_cash, cost_scenarios, specs=None, start=None, end=None,
+                   partition_fractions=DEFAULT_FRACTIONS):
     """Run every spec under every cost scenario on identical inputs, reconcile each run, and report.
 
     Fail closed: any fairness violation raises FairnessError and any run the independent evaluator cannot reconcile
     raises ReconcileError, in both cases before anything is reported. `cost_scenarios` is caller-supplied
     ({name: Costs} or (name, Costs) pairs); no cost level is assumed. Result order and identity do not depend on
     the input ordering of bars, specs or scenarios.
+
+    Partitions are chronological blocks of the effective run calendar. Train and validation metrics are reported under
+    `development`; the holdout and the full range are under `report_only` and nothing consumes them. All runs are a
+    single continuous run per (strategy, scenario); period metrics are slices of that run, each starting from the
+    prior period's closing equity.
     """
     scenarios, specs = _scenarios(cost_scenarios), _specs(specs)
     _check_bars(bars)
@@ -269,11 +350,15 @@ def run_experiment(bars, initial_cash, cost_scenarios, specs=None, start=None, e
         ctx.prec = 50
         expected = sorted({d for s in bars.values() for d in s})
         expected = [d for d in expected if (start is None or d >= start) and (end is None or d <= end)]
+        parts = partition_dates(expected, partition_fractions) if expected else {}
+        bars_sha = ps.bars_digest(bars)
         raw = []
         for spec in specs:
             for name, costs in scenarios:
-                strat = spec.factory(list(universe))
+                strat = _PointInTime(spec.factory(list(universe)), spec.id)
                 raw.append((spec, name, costs, strat, ps.run(bars, strat, cash, costs, start, end)))
+        if ps.bars_digest(bars) != bars_sha:
+            raise FairnessError("the input bars changed while the experiment was running")
         for spec, name, costs, _, result in raw:
             tag = f"{spec.id}/{name}"
             if [d for d, _ in result["equity"]] != expected:
@@ -288,28 +373,39 @@ def run_experiment(bars, initial_cash, cost_scenarios, specs=None, start=None, e
             ok, details = ev.reconcile(bars, result, costs)
             if not ok:
                 raise ReconcileError(f"{spec.id}/{name} did not reconcile: {details.get('errors')}")
-        bars_sha, schema = ps.bars_digest(bars), {"experiment": EXPERIMENT_SCHEMA_VERSION,
-                                                  "simulator": ps.SIM_SCHEMA_VERSION,
-                                                  "evaluator": ev.EVAL_SCHEMA_VERSION}
+        # Dev/holdout boundary: decisions through the validation end must not depend on any holdout bar.
+        val_end, first_costs = parts["validation"][-1], scenarios[0][1]
+        for spec in specs:
+            full = next(r["decisions"] for sp, n, c, _, r in raw if sp is spec and c is first_costs)
+            check_point_in_time(spec, bars, cash, val_end, first_costs, full, start)
+        schema = {"experiment": EXPERIMENT_SCHEMA_VERSION, "simulator": ps.SIM_SCHEMA_VERSION,
+                  "evaluator": ev.EVAL_SCHEMA_VERSION}
         rng = _identity_range(start, end, expected)
+        frac = [canonical_fraction(f) for f in partition_fractions]
+        part_info = {n: {"first": p[0], "last": p[-1], "sessions": len(p)} for n, p in parts.items()}
         runs = []
         for spec, name, costs, strat, result in raw:
             diag = strat.diagnostics_sha256() if hasattr(strat, "diagnostics_sha256") else None
             run_id = {"strategy": {"id": spec.id, "version": spec.version, "params": dict(spec.params)},
                       "cost_scenario": name, "costs": dict(result["costs"]), "schema": schema,
                       "bars_sha256": bars_sha, "universe": universe, "initial_cash": cash, "range": rng,
-                      "diagnostics_sha256": diag, "simulator_log_sha256": result["log_sha256"]}
+                      "partitions": {"fractions": frac, "periods": part_info}, "diagnostics_sha256": diag, "simulator_log_sha256": result["log_sha256"]}
+            eq = dict(result["equity"])
+            refs = {"train": cash, "validation": eq[parts["train"][-1]], "holdout": eq[parts["validation"][-1]]}
+            pm = {n: period_metrics(result, parts[n], refs[n]) for n in PARTITION_NAMES}
             runs.append({"strategy_id": spec.id, "strategy_version": spec.version, "cost_scenario": name,
                          "bars_sha256": bars_sha, "diagnostics_sha256": diag,
                          "simulator_log_sha256": result["log_sha256"], "run_sha256": ps.log_hash(run_id),
                          "reconciled": True,
-                         "report_only": {"full_range": period_metrics(result, expected, cash)}})
+                         "development": {"train": pm["train"], "validation": pm["validation"]},
+                         "report_only": {"holdout": pm["holdout"],
+                                         "full_range": period_metrics(result, expected, cash)}})
         identity = {"schema": schema, "bars_sha256": bars_sha, "universe": universe, "initial_cash": cash,
-                    "range": rng,
+                    "range": rng, "partitions": {"fractions": frac, "periods": part_info},
                     "cost_ladder": {n: {"fee_bps": ps.D(c.fee_bps), "spread_bps": ps.D(c.spread_bps),
                                         "slippage_bps": ps.D(c.slippage_bps)} for n, c in scenarios},
                     "strategies": [{"id": s.id, "version": s.version, "params": dict(s.params)} for s in specs],
                     "runs": [[r["strategy_id"], r["cost_scenario"], r["run_sha256"]] for r in runs]}
-        return {"schema_version": EXPERIMENT_SCHEMA_VERSION, "identity": identity,
+        return {"schema_version": EXPERIMENT_SCHEMA_VERSION, "identity": identity, "partitions": part_info,
                 "experiment_sha256": ps.log_hash(identity), "runs": runs,
                 "unavailable_metrics": dict(UNAVAILABLE_METRICS), "notice": NOTICE}

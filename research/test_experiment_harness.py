@@ -123,9 +123,10 @@ class HarnessCoreTests(unittest.TestCase):
         self.assertEqual({k[1] for k in keys}, {"zero", "synthetic_nonzero"})
 
     def test_all_runs_share_dates_cash_and_bars(self):
-        self.assertEqual(len(self.cap.results), 8)
-        self.assertEqual(len({tuple(d for d, _ in r["equity"]) for r in self.cap.results}), 1)
-        self.assertEqual({r["initial_cash"] for r in self.cap.results}, {D(100000)})
+        self.assertEqual(len(self.cap.results), 12)       # 8 experiment runs, then 4 truncated point-in-time checks
+        main = self.cap.results[:8]
+        self.assertEqual(len({tuple(d for d, _ in r["equity"]) for r in main}), 1)
+        self.assertEqual({r["initial_cash"] for r in main}, {D(100000)})
         self.assertEqual(len({r["bars_sha256"] for r in self.res["runs"]}), 1)
 
     def test_every_run_is_reconciled_with_explicit_costs(self):
@@ -190,7 +191,7 @@ class FailClosedTests(unittest.TestCase):
     def test_tampered_simulator_output_is_rejected_by_the_real_evaluator(self):
         def tampered(bars, strat, cash, costs, start=None, end=None):
             r = REAL_RUN(bars, strat, cash, costs, start, end)
-            if isinstance(strat, mt.MomentumTrendV1):
+            if isinstance(getattr(strat, "inner", strat), mt.MomentumTrendV1):
                 r["equity"][-1] = (r["equity"][-1][0], r["equity"][-1][1] + 1)
             return r
         with mock.patch.object(ps, "run", tampered):
@@ -209,7 +210,7 @@ class FailClosedTests(unittest.TestCase):
 class FairnessTests(unittest.TestCase):
     def _patched(self, **override):
         def fake(bars, strat, cash, costs, start=None, end=None):
-            if isinstance(strat, mt.MomentumTrendV1):
+            if isinstance(getattr(strat, "inner", strat), mt.MomentumTrendV1):
                 cash = override.get("cash", cash)
                 costs = override.get("costs", costs)
                 start = override.get("start", start)
