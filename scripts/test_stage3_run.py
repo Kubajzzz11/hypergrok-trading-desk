@@ -61,6 +61,7 @@ class Stage3RunTest(unittest.TestCase):
 
     def test_three_cases_write_artifacts_and_verified_v3_records(self):
         self.assertEqual(stage3_run.main(self.args()), 0)
+        self.assertLess(pnl["10"], pnl["5"])
         index = json.loads((self.root / "out" / "index.json").read_text())
         self.assertEqual(sorted(index["cases"]), ["10", "20", "5"])
         for slip, case in index["cases"].items():
@@ -201,32 +202,198 @@ class BenchmarkTest(unittest.TestCase):
         result, bars = self.make("10000", "0", "0", [("1", "1"), ("100", "102"), ("101", "99"), ("99", "101"), ("500", "500")])
         b = stage3_run.buy_and_hold_benchmark(result, bars)
         self.assertEqual(b["simulated_bars"], 3)
-        self.assertEqual(Decimal(b["quantity"]), 100)
-        self.assertEqual(Decimal(b["net_pnl"]), 100)  # 100 x (101 - 100); the outer bars are not used
-        self.assertEqual(Decimal(b["return"]), Decimal("0.01"))
-        # marks 10200, 9900, then liquidated 10100: peak 10200, trough 9900
-        self.assertEqual(Decimal(b["max_drawdown_fraction"]), stage3_run._C.divide(Decimal(300), Decimal(10200)))
+        self.assertEqual(Decimal(b["quantity"]), 50)  # 50% of 10000 = 5000 notional at 100
+        self.assertEqual(Decimal(b["net_pnl"]), 50)  # 50 x (101 - 100); the outer bars are not used
+        self.assertEqual(Decimal(b["return"]), Decimal("0.005"))
+        self.assertEqual(b["exposure_fraction_of_initial_equity"], "0.5")
+        # marks 5000 + 50 x close: 10100, 9950, then liquidated 10050: peak 10100, trough 9950
+        self.assertEqual(Decimal(b["max_drawdown_fraction"]), stage3_run._C.divide(Decimal(150), Decimal(10100)))
 
-    def test_fee_charged_on_both_legs(self):
-        result, bars = self.make("10100", "100", "0", [("1", "1"), ("100", "105"), ("100", "110"), ("1", "1")])
+    def test_full_exposure_is_available_and_explicit(self):
+        result, bars = self.make("10000", "0", "0", [("1", "1"), ("100", "102"), ("101", "101"), ("1", "1")])
+        b = stage3_run.buy_and_hold_benchmark(result, bars, Decimal(1))
+        self.assertEqual(Decimal(b["quantity"]), 100)
+        self.assertEqual(Decimal(b["net_pnl"]), 100)
+        self.assertEqual(b["exposure_fraction_of_initial_equity"], "1")
+
+    def test_fee_charged_on_both_legs_on_top_of_notional(self):
+        result, bars = self.make("10000", "100", "0", [("1", "1"), ("100", "105"), ("100", "110"), ("1", "1")])
         b = stage3_run.buy_and_hold_benchmark(result, bars)
-        self.assertEqual(Decimal(b["quantity"]), 100)  # 10100 / (100 x 1.01)
-        self.assertEqual(Decimal(b["total_fees"]), 210)  # 100 on entry + 110 on exit
-        self.assertEqual(Decimal(b["ending_equity"]), 10890)
-        self.assertEqual(Decimal(b["net_pnl"]), 790)
+        self.assertEqual(Decimal(b["quantity"]), 50)  # notional 5000 at 100
+        self.assertEqual(Decimal(b["total_fees"]), 105)  # 50 on entry + 55 on exit (5500 x 1%)
+        self.assertEqual(Decimal(b["ending_equity"]), 10395)
+        self.assertEqual(Decimal(b["net_pnl"]), 395)
 
     def test_slippage_is_adverse_on_both_legs(self):
         result, bars = self.make("11000", "0", "1000", [("1", "1"), ("100", "100"), ("1", "1")])
         b = stage3_run.buy_and_hold_benchmark(result, bars)
         self.assertEqual(Decimal(b["entry_fill"]), 110)
         self.assertEqual(Decimal(b["exit_fill"]), 90)
-        self.assertEqual(Decimal(b["net_pnl"]), -2000)  # 100 x (90 - 110)
+        self.assertEqual(Decimal(b["quantity"]), 50)
+        self.assertEqual(Decimal(b["net_pnl"]), -1000)  # 50 x (90 - 110)
 
     def test_no_simulated_bars_gives_no_benchmark_and_convention_is_explicit(self):
         from types import SimpleNamespace as NS
         self.assertIsNone(stage3_run.buy_and_hold_benchmark(NS(config=(), equity_curve=()), []))
-        for word in ("Spread", "funding", "liquidity"):
+        for word in ("Spread", "funding", "liquidity", "50%", "not a realistic benchmark"):
             self.assertIn(word, stage3_run.BENCHMARK_CONVENTION)
+
+    def test_boundary_inputs_fail_clearly(self):
+        from types import SimpleNamespace as NS
+        oc = [("1", "1"), ("100", "102"), ("101", "99"), ("1", "1")]
+        for args, msg in ((("0", "0", "0"), "initial_equity"), (("-5", "0", "0"), "initial_equity"),
+                          (("100", "-1", "0"), "taker_fee_bps"), (("100", "0", "-1"), "slippage_bps"),
+                          (("100", "0", "10000"), "slippage_bps"), (("100", "NaN", "0"), "not finite"),
+                          (("100", "abc", "0"), "not a decimal"), (("100", "0", "Infinity"), "not finite")):
+            result, bars = self.make(*args, oc)
+            with self.assertRaisesRegex(ValueError, msg):
+                stage3_run.buy_and_hold_benchmark(result, bars)
+        result, bars = self.make("100", "0", "0", oc)
+        result.config = (("initial_equity", "100"), ("taker_fee_bps", "0"))  # slippage key missing
+        with self.assertRaisesRegex(ValueError, "slippage_bps"):
+            stage3_run.buy_and_hold_benchmark(result, bars)
+        for frac in (Decimal(0), Decimal("1.5"), Decimal(-1)):
+            result, bars = self.make("100", "0", "0", oc)
+            with self.assertRaisesRegex(ValueError, "exposure_fraction"):
+                stage3_run.buy_and_hold_benchmark(result, bars, frac)
+        # duplicate bar close timestamps
+        result, bars = self.make("100", "0", "0", oc)
+        bars[2].close_time_ms = bars[1].close_time_ms
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            stage3_run.buy_and_hold_benchmark(result, bars)
+        # simulated timestamps absent from the bars
+        result, bars = self.make("100", "0", "0", oc)
+        with self.assertRaisesRegex(ValueError, "not in the dataset"):
+            stage3_run.buy_and_hold_benchmark(NS(config=result.config, equity_curve=((424242, Decimal(0)),)), bars)
+        with self.assertRaisesRegex(ValueError, "not in the dataset"):
+            stage3_run.buy_and_hold_benchmark(result, [])
+        # curve length that does not match the contiguous bar window (a missing bar)
+        result, bars = self.make("100", "0", "0", [("1", "1"), ("100", "102"), ("101", "99"), ("99", "101"), ("1", "1")])
+        del bars[2]
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            stage3_run.buy_and_hold_benchmark(result, bars)
+        # reversed curve order
+        result, bars = self.make("100", "0", "0", oc)
+        result.equity_curve = tuple(reversed(result.equity_curve))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            stage3_run.buy_and_hold_benchmark(result, bars)
+        # non-positive prices
+        for idx, field in ((1, "open"), (2, "close")):
+            result, bars = self.make("100", "0", "0", oc)
+            setattr(bars[idx], field, Decimal(0))
+            with self.assertRaisesRegex(ValueError, "non-positive"):
+                stage3_run.buy_and_hold_benchmark(result, bars)
+
+
+def _fake_result(equity="10000", fee="0", slip="0", curve_bars=()):
+    from types import SimpleNamespace as NS
+    trade = NS(side="long", decision_index=1, entry_open_time_ms=1000, entry_reference=Decimal(100), entry_price=Decimal(100),
+               quantity=Decimal(50), notional=Decimal(5000), stop_level=Decimal(95), exit_bar_close_time_ms=2999,
+               exit_reason="signal", exit_reference=Decimal(101), exit_price=Decimal(101), entry_fee=Decimal(0),
+               exit_fee=Decimal(0), slippage_cost=Decimal(0), gross_pnl=Decimal(50), net_pnl=Decimal(50), bars_held=2,
+               stop_gap=False)
+    return NS(config=(("initial_equity", equity), ("taker_fee_bps", fee), ("slippage_bps", slip)), trades=[trade],
+              equity_curve=tuple((b.close_time_ms, Decimal(0)) for b in curve_bars), open_position=None, verdict="EXPLORATORY",
+              reasons=["synthetic"], config_sha256="c" * 64, strategy_sha256="s" * 64, manifest_sha256="m" * 64,
+              engine_source_sha256="e" * 64, runtime=(("python", "x"),), decisions=2, simulated_bars=len(curve_bars),
+              metrics=(("completed_trades", 1),), counters=(("entries_rejected", 0),), limitations=["engine limitation"])
+
+
+def _synthetic_bars():
+    from types import SimpleNamespace as NS
+    oc = [("1", "1"), ("100", "102"), ("101", "101"), ("1", "1")]
+    return [NS(close_time_ms=1000 * (i + 1) - 1, open=Decimal(o), close=Decimal(c)) for i, (o, c) in enumerate(oc)]
+
+
+STUB_REPORT = "Verdict: EXPLORATORY\nstub engine line\nA backtest describes this data under these assumptions."
+
+
+class BenchmarkIntegrationTest(unittest.TestCase):
+    """write_case and main() wiring with mocks only: no engine, no dataset, no archive, no run store, no network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        from types import SimpleNamespace as NS
+        self.stored = NS(run_id="r" * 64, storage_status="durably_stored", format_version=3)
+
+    def write(self, name, result, bars):
+        from unittest import mock
+        with mock.patch.object(stage3_run, "render_report", return_value=STUB_REPORT):
+            return stage3_run.write_case(self.root / name, result, self.stored, bars)
+
+    def test_write_case_emits_benchmark_in_summary_and_report(self):
+        bars = _synthetic_bars()
+        summary = self.write("with", _fake_result(curve_bars=bars[1:3]), bars)
+        on_disk = json.loads((self.root / "with" / "summary.json").read_text())
+        self.assertEqual(on_disk["benchmark_buy_and_hold"], summary["benchmark_buy_and_hold"])
+        bench = on_disk["benchmark_buy_and_hold"]
+        self.assertEqual(bench["exposure_fraction_of_initial_equity"], "0.5")
+        self.assertEqual(Decimal(bench["net_pnl"]), 50)  # 50 x (101 - 100)
+        self.assertEqual(bench["convention"], stage3_run.BENCHMARK_CONVENTION)
+        text = (self.root / "with" / "report.txt").read_text()
+        self.assertIn("Benchmark buy-and-hold (50% of initial equity", text)
+        self.assertIn("not a realistic benchmark", text)
+        self.assertIn(f"net PnL {bench['net_pnl']}", text)
+        self.assertIn("Benchmark convention: ", text)
+        self.assertIn("Run record: " + "r" * 64, text)
+
+    def test_write_case_without_bars_has_no_benchmark(self):
+        bars = _synthetic_bars()
+        self.write("without", _fake_result(curve_bars=bars[1:3]), None)
+        on_disk = json.loads((self.root / "without" / "summary.json").read_text())
+        self.assertNotIn("benchmark_buy_and_hold", on_disk)
+        self.assertNotIn("Benchmark", (self.root / "without" / "report.txt").read_text())
+
+    def test_write_case_with_empty_curve_has_no_benchmark(self):
+        self.write("empty", _fake_result(curve_bars=()), _synthetic_bars())
+        self.assertNotIn("benchmark_buy_and_hold", json.loads((self.root / "empty" / "summary.json").read_text()))
+
+    def test_write_case_propagates_benchmark_error(self):
+        bars = _synthetic_bars()
+        with self.assertRaisesRegex(ValueError, "initial_equity"):
+            self.write("bad", _fake_result(equity="0", curve_bars=bars[1:3]), bars)
+
+    def test_main_passes_dataset_bars_to_write_case(self):
+        from unittest import mock
+        from types import SimpleNamespace as NS
+        bars = _synthetic_bars()
+        prov = NS(status="complete", candles_observed=4, coin="ETH", dex=None, network="mainnet", interval="1h", start_ms=0,
+                  end_ms=4000, funding_requested=False, as_of_ms=1, manifest_sha256="m" * 64)
+        dataset = NS(provenance=prov, bars=bars)
+        (self.root / "strategy.json").write_text("{}")
+        seen = []
+
+        def fake_run(spec, ds, cfg):
+            seen.append(dict(cfg.__dict__) if hasattr(cfg, "__dict__") else cfg)
+            return _fake_result(slip=str(cfg.slippage_bps), curve_bars=bars[1:3])
+
+        argv = ["--bundle", "b", "--strategy", str(self.root / "strategy.json"), "--archive", "a", "--run-root", "r",
+                "--out", str(self.root / "out"), "--initial-equity", "10000", "--taker-fee-bps", "0",
+                "--slippage-bps", "5", "--slippage-bps", "10", "--score-start-ms", "1", "--score-end-ms", "2",
+                "--expect-candles", "4", "--expect-coin", "ETH", "--expect-network", "mainnet", "--expect-interval", "1h",
+                "--expect-start-ms", "0", "--expect-end-ms", "4000", "--expect-funding-requested", "false"]
+        with mock.patch.object(stage3_run, "load_dataset", return_value=dataset), \
+                mock.patch.object(stage3_run, "parse_strategy", return_value=object()), \
+                mock.patch.object(stage3_run, "run_backtest", side_effect=fake_run), \
+                mock.patch.object(stage3_run, "render_report", return_value=STUB_REPORT), \
+                mock.patch.object(stage3_run.arc, "store_sources"), mock.patch.object(stage3_run.arc, "store_dataset"), \
+                mock.patch.object(stage3_run.repro, "store_run", return_value=self.stored), \
+                mock.patch.object(stage3_run.repro, "classify_run", return_value=NS(level="L1")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(stage3_run.main(argv), 0)
+        self.assertEqual(len(seen), 2)
+        pnl = {}
+        for slip in ("5", "10"):
+            d = self.root / "out" / f"slippage_{slip}bps"
+            bench = json.loads((d / "summary.json").read_text())["benchmark_buy_and_hold"]
+            pnl[slip] = Decimal(bench["net_pnl"])
+            self.assertLess(pnl[slip], 50)  # each case's own slippage reaches the benchmark
+            self.assertIn("Benchmark buy-and-hold", (d / "report.txt").read_text())
+        self.assertLess(pnl["10"], pnl["5"])
+        index = json.loads((self.root / "out" / "index.json").read_text())
+        self.assertEqual(sorted(index["cases"]), ["10", "5"])
 
 
 if __name__ == "__main__":

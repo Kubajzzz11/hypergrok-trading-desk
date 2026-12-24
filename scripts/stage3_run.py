@@ -113,7 +113,7 @@ def write_case(out_dir, result, stored, bars=None):
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     text = stage3_report_text(result)
     if bench is not None:
-        text += (f"\nBenchmark buy-and-hold (same window, fee and slippage): net PnL {bench['net_pnl']}, return {bench['return']}, "
+        text += (f"\nBenchmark buy-and-hold (50% of initial equity, same window, fee and slippage; not a realistic benchmark): net PnL {bench['net_pnl']}, return {bench['return']}, "
                  f"max close-sampled drawdown fraction {bench['max_drawdown_fraction']}, fees {bench['total_fees']}.\n"
                  f"Benchmark convention: {BENCHMARK_CONVENTION}")
     text += f"\nRun record: {stored.run_id} ({stored.storage_status}, format_version {stored.format_version})\n"
@@ -121,30 +121,68 @@ def write_case(out_dir, result, stored, bars=None):
     return summary
 
 
+BENCHMARK_EXPOSURE_FRACTION = Decimal("0.5")  # same as the Stage 3 strategy's fixed_fraction_equity 0.5 at its first entry
 BENCHMARK_CONVENTION = (
-    "Buy-and-hold benchmark: one long position sized to use all initial equity (quantity = equity / (buy fill x (1 + fee))), "
-    "bought at the open of the first simulated bar (the first bar the strategy could fill on) at the reference open x (1 + "
-    "slippage), and liquidated at the close of the last simulated bar at close x (1 - slippage). The same taker fee and "
-    "slippage as the strategy case are charged on both legs. Spread, liquidity, latency, margin and funding are not modelled. "
-    "Net PnL here excludes funding. Drawdown is close-sampled, peak seeded with initial equity, with the last point replaced "
-    "by the liquidated equity. Hypothetical accounting only; not a trade approval or evidence of future results.")
+    "Buy-and-hold benchmark: one long position whose notional is 50% of initial equity, the same fraction as the strategy's "
+    "first entry (the remaining 50% stays in cash and earns nothing); the taker fee is charged on top of the notional, as the "
+    "engine does. It is bought at the open of the first simulated bar (the first bar the strategy could fill on) at the "
+    "reference open x (1 + slippage), and liquidated at the close of the last simulated bar at close x (1 - slippage). The "
+    "same taker fee and slippage as the strategy case are charged on both legs. Return and drawdown are fractions of total "
+    "initial equity, like the strategy's. The strategy compounds its size and may be flat; the benchmark does neither. "
+    "Spread, liquidity, latency, margin and funding are not modelled, so this is not a realistic benchmark. Net PnL here "
+    "excludes funding. Drawdown is close-sampled, peak seeded with initial equity, with the last point replaced by the "
+    "liquidated equity. Hypothetical accounting only; not a trade approval or evidence of future results.")
 
 
-def buy_and_hold_benchmark(result, bars):
+def _benchmark_decimal(cfg, key):
+    try:
+        v = Decimal(cfg[key])
+    except (KeyError, TypeError, ArithmeticError, ValueError):
+        raise ValueError(f"benchmark: config {key} is missing or not a decimal") from None
+    if not v.is_finite():
+        raise ValueError(f"benchmark: config {key} is not finite")
+    return v
+
+
+def buy_and_hold_benchmark(result, bars, exposure_fraction=BENCHMARK_EXPOSURE_FRACTION):
     """Pure offline benchmark over the strategy's own simulated window. `result` is the engine result of the strategy case
-    (config, equity curve times) and `bars` the same loaded dataset bars. Returns None when the run simulated no bars."""
+    (config, equity curve times) and `bars` the same loaded dataset bars. Returns None when the run simulated no bars.
+    Raises ValueError, never a misleading number, on unusable inputs."""
     if not result.equity_curve:
         return None
     cfg = dict(result.config)
-    equity0, fee_bps, slip_bps = (Decimal(cfg[k]) for k in ("initial_equity", "taker_fee_bps", "slippage_bps"))
+    equity0, fee_bps, slip_bps = (_benchmark_decimal(cfg, k) for k in ("initial_equity", "taker_fee_bps", "slippage_bps"))
+    if equity0 <= 0:
+        raise ValueError("benchmark: initial_equity must be positive")
+    if fee_bps < 0:
+        raise ValueError("benchmark: taker_fee_bps must not be negative")
+    if not 0 <= slip_bps < 10000:
+        raise ValueError("benchmark: slippage_bps must be in [0, 10000)")
+    if not 0 < exposure_fraction <= 1:
+        raise ValueError("benchmark: exposure_fraction must be in (0, 1]")
     fee = _C.divide(fee_bps, Decimal(10000))
     slip = _C.divide(slip_bps, Decimal(10000))
-    by_close = {b.close_time_ms: i for i, b in enumerate(bars)}
-    first = by_close[result.equity_curve[0][0]]
-    last = by_close[result.equity_curve[-1][0]]
+    by_close = {}
+    for i, b in enumerate(bars):
+        if b.close_time_ms in by_close:
+            raise ValueError(f"benchmark: duplicate bar close time {b.close_time_ms}")
+        by_close[b.close_time_ms] = i
+    times = [t for t, _ in result.equity_curve]
+    for t in (times[0], times[-1]):
+        if t not in by_close:
+            raise ValueError(f"benchmark: simulated bar close time {t} is not in the dataset bars")
+    first, last = by_close[times[0]], by_close[times[-1]]
+    if last < first or last - first + 1 != len(times):
+        raise ValueError("benchmark: simulated window does not match the dataset bars")
     window = bars[first:last + 1]
+    for b in (window[0], window[-1]):
+        if b.open <= 0 or b.close <= 0:
+            raise ValueError("benchmark: non-positive bar price")
+    if any(b.close <= 0 for b in window):
+        raise ValueError("benchmark: non-positive bar price")
+    notional = _C.multiply(equity0, exposure_fraction)
     entry = _C.multiply(window[0].open, _C.add(Decimal(1), slip))
-    qty = _C.divide(equity0, _C.multiply(entry, _C.add(Decimal(1), fee)))
+    qty = _C.divide(notional, entry)
     entry_fee = _C.multiply(_C.multiply(qty, entry), fee)
     cash = _C.subtract(equity0, _C.add(_C.multiply(qty, entry), entry_fee))
     exit_price = _C.multiply(window[-1].close, _C.subtract(Decimal(1), slip))
@@ -157,7 +195,8 @@ def buy_and_hold_benchmark(result, bars):
         if peak > 0:
             worst = max(worst, _C.divide(_C.subtract(peak, e), peak))
     net = _C.subtract(final, equity0)
-    return {"convention": BENCHMARK_CONVENTION, "first_bar_close_time_ms": window[0].close_time_ms,
+    return {"convention": BENCHMARK_CONVENTION, "exposure_fraction_of_initial_equity": str(exposure_fraction),
+            "first_bar_close_time_ms": window[0].close_time_ms,
             "last_bar_close_time_ms": window[-1].close_time_ms, "simulated_bars": len(window),
             "entry_fill": str(entry), "exit_fill": str(exit_price), "quantity": str(qty),
             "total_fees": str(_C.add(entry_fee, exit_fee)), "net_pnl": str(net),
