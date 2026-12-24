@@ -29,6 +29,14 @@ PARAMS = MappingProxyType({
     "weight_quantum": Decimal("1E-8"),  # weights rounded DOWN to this, so the sum can never exceed 1
 })
 
+CHANGE_TYPES = ("open", "increase", "reduce", "close", "unchanged")
+ACTION_SEMANTICS = (
+    "action and change_type describe the direction of the strategy's TARGET weight versus its previous target only. "
+    "BUY/SELL never prove a fill: orders fill at the next open, may be partial or skipped, and the simulator also "
+    "restores target shares after price drift, so an unchanged target (HOLD/unchanged) can still trade. "
+    "NO_ORDER marks a non-rebalance date on which no order is requested. Realised holdings are in the simulator "
+    "snapshots and fills.")
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -141,7 +149,7 @@ class MomentumTrendV1:
         if not is_first_session(date, hist):
             self.diagnostics.append({
                 "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": False, "symbol": None,
-                "action": "HOLD", "reason": "non_rebalance_day"})
+                "action": "NO_ORDER", "change_type": None, "reason": "non_rebalance_day"})
             return None
         calendar = sorted({d for series in hist.values() for d, _ in series})
         need = PARAMS["lookback_sessions"] + 1
@@ -166,25 +174,25 @@ class MomentumTrendV1:
         for s in self.symbols:
             w, prev, f = weights.get(s, Decimal(0)), self._prev[s], feats[s]
             if w > prev:
-                action = "BUY"       # opening or increasing the target weight
+                action, ctype = "BUY", ("open" if prev == 0 else "increase")    # target weight direction only
             elif w < prev:
-                action = "SELL"      # reducing or closing the target weight
+                action, ctype = "SELL", ("close" if w == 0 else "reduce")       # target weight direction only
             elif w > 0:
-                action = "HOLD"      # target weight unchanged and held
+                action, ctype = "HOLD", "unchanged"      # target unchanged and held (the simulator may still trade)
             else:
-                action = "NO_TRADE"  # zero before and zero now
+                action, ctype = "NO_TRADE", "unchanged"  # zero before and zero now
             self.diagnostics.append({
                 "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": True, "symbol": s,
                 "momentum": f and f["momentum"], "close": f and f["close"], "sma": f and f["sma"],
                 "trend_ok": f and f["trend_ok"], "vol": f and f["vol"], "reason": reasons[s],
                 "last_bar_date": hist[s][-1][0] if s in hist and hist[s] else None, "missing_sessions": missing[s],
                 "rank": rank.get(s), "selected": s in weights, "prev_weight": prev, "target_weight": w,
-                "action": action, "exposure": exposure, "cash_weight": 1 - exposure})
+                "action": action, "change_type": ctype, "exposure": exposure, "cash_weight": 1 - exposure})
         self._prev = {s: weights.get(s, Decimal(0)) for s in self.symbols}
         return {s: w for s, w in weights.items() if w > 0}  # {} = all cash
 
     def diagnostics_sha256(self):
-        return ps.log_hash([STRATEGY_ID, STRATEGY_VERSION, dict(PARAMS), self.diagnostics])
+        return ps.log_hash([STRATEGY_ID, STRATEGY_VERSION, dict(PARAMS), ACTION_SEMANTICS, self.diagnostics])
 
 
 def run_candidate(bars, symbols, initial_cash, costs, start=None, end=None):

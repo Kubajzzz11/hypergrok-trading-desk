@@ -177,13 +177,13 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(sorted({r["date"] for r in s2.diagnostics if r["rebalance"]}), [nxt])
         self.assertFalse(any(r["rebalance"] for r in s2.diagnostics if r["date"] > nxt))
 
-    def test_non_rebalance_day_is_hold_none(self):
+    def test_non_rebalance_day_is_no_order_none(self):
         s = mt.MomentumTrendV1(["A"])
         p = {"A": path("0.002", "0.005")}
         self.assertIsNotNone(s(R1, hist(p, R1)))
         self.assertIsNone(s(NON_REB, hist(p, NON_REB)))
         r = rows(s, NON_REB)
-        self.assertEqual((len(r), r[0]["action"], r[0]["rebalance"], r[0]["symbol"]), (1, "HOLD", False, None))
+        self.assertEqual((len(r), r[0]["action"], r[0]["rebalance"], r[0]["symbol"]), (1, "NO_ORDER", False, None))
 
 
 class DecisionTests(unittest.TestCase):
