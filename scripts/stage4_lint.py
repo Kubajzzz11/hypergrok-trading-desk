@@ -303,7 +303,27 @@ def lint_report(text, footer=REPORT_FOOTER):
                 add("channel_mismatch")
         elif "report.chronology_status" in fields and fields["report.chronology_status"] != "not_applicable_synthetic":
             add("channel_mismatch")
-    if channel == "synthetic_test":
+    minimal_invalid = fields.get("report.data_status") == "S4_INVALID"
+    if minimal_invalid:
+        # Rev 10 section 2 minimal form: only the five header fields and the FOOTER; nothing else is required or allowed
+        allowed = {"report.schema_id", "report.channel", "report.prereg_sha256", "report.data_status",
+                   "report.reason_codes"}
+        if any(c not in ("FIELD", "FOOTER") for c, _ in parsed) or any(k not in allowed for k in fields):
+            add("schema_violation")
+    # report.reason_codes: comma-separated codes from the closed inventory (one code is a valid list); an INVALID
+    # report lists non-contingent INVALID-scope codes, any other report lists INSUFFICIENT/ROW_LEVEL/DOWNGRADE codes
+    if "report.reason_codes" in fields:
+        listed = fields["report.reason_codes"].split(",")
+        if minimal_invalid:
+            ok_codes = set(sch.CODE_SCOPES["INVALID"])
+        else:
+            ok_codes = set(sch.CODE_SCOPES["INSUFFICIENT"]) | set(sch.CODE_SCOPES["ROW_LEVEL"]) \
+                | set(sch.CODE_SCOPES["DOWNGRADE"])
+        if not all(x in ok_codes for x in listed) or len(set(listed)) != len(listed):
+            add("schema_violation")
+    if minimal_invalid:
+        pass
+    elif channel == "synthetic_test":
         need_n.add("N12")
     elif channel == "production" and fields.get("report.data_status") != "S4_INVALID" \
             and fields.get("report.chronology_status") in sch.CHRONOLOGY:

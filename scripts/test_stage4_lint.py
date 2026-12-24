@@ -360,6 +360,32 @@ class EngineBlock(unittest.TestCase):
         self.assertEqual(lint.lint_report(raw(*inv)), [])
         self.assertIn("schema_violation", lint.lint_report(raw(*inv[:-1])))
 
+    def test_minimal_invalid_form_and_reason_codes(self):
+        H = "a" * 64
+        def inv(ch, sid, codes="schema_violation", extra=()):
+            return ["FIELD report.schema_id=" + sid, "FIELD report.channel=" + ch, f"FIELD report.prereg_sha256={H}",
+                    "FIELD report.data_status=S4_INVALID", "FIELD report.reason_codes=" + codes, *extra]
+        raw = lambda *ls: report(*ls, hdr=False)  # noqa: E731
+        prod = lambda *a, **k: inv("production", "s4.report.v1", *a, **k)  # noqa: E731
+        syn = lambda *a, **k: inv("synthetic_test", "s4.synthetic_report.v1", *a, **k)  # noqa: E731
+        # accepted: production and synthetic minimal forms, no N12 / chronology; multiple valid INVALID codes
+        self.assertEqual(lint.lint_report(raw(*prod())), [])
+        self.assertEqual(lint.lint_report(raw(*syn())), [])
+        self.assertEqual(lint.lint_report(raw(*prod("replay_mismatch,spent_overlap"))), [])
+        # rejected: extra fields, prose, notice, engine and diag lines
+        for extra in (["FIELD report.return_verification=not_established"], ["FIELD report.chronology_status=not_recorded"],
+                      ["PROSE x"], ["NOTICE " + lint.NOTICES["N10"]], ["NOTICE " + lint.NOTICES["N12"]],
+                      ["ENGINE Verdict: EXPLORATORY"], ["ENGINE_DIAG Reason: x"]):
+            self.assertIn("schema_violation", lint.lint_report(raw(*prod(extra=extra))), extra)
+        # reason codes: unknown, wrong scope, contingent, duplicate, empty entry
+        for bad in ("not_a_code", "bars_incomplete", "anchor_invalid", "open_at_segment_end",
+                    "schema_violation,schema_violation", "schema_violation,", ""):
+            self.assertIn("schema_violation", lint.lint_report(raw(*prod(bad))), bad)
+        # non-INVALID reports: INSUFFICIENT/DOWNGRADE codes accepted, INVALID-scope codes refused
+        self.assertEqual(lint.lint_report(report("FIELD report.reason_codes=bars_incomplete,replay_not_run")), [])
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.reason_codes=replay_mismatch")))
+        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.reason_codes=anchor_expired")))
+
     def test_empty_footer_only_and_field_free_inputs_are_refused(self):
         self.assertIn("schema_violation", lint.lint_report(""))
         self.assertIn("schema_violation", lint.lint_report("FOOTER " + FOOT))
