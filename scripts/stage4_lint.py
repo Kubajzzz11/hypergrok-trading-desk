@@ -204,6 +204,33 @@ def _derived_downgrades(fields, status):
     return need
 
 
+# Rev 9 C.4 per-run fields (always required) and the CostCase fields copied from the prereg (Rev 9 C.1). The
+# fee_evidence_ref is non-null iff fee_status=evidence_backed (Rev 9 C.1), so it is conditional.
+_RUN_REQUIRED = ("run_id", "body_sha256", "local_durable", "archive_L1", "replay", "engine_verdict",
+                 "completed_trades", "open_position_at_end", "volume_label", "layer2_status",
+                 "cost_kind", "fee_bps", "fee_status", "slippage_bps", "slippage_status",
+                 "funding_cash_flow", "claim_scope")
+
+
+def _check_run_blocks(fields, field_counts, run_keys, add):
+    """Production S4_COMPLETE only (Rev 8 section 5, Rev 9 C.1/C.4, Rev 10 section 1): run ids follow the closed
+    id format, exactly one reference run run[ref] exists, and every run block states every mandated field once."""
+    for rid, ks in run_keys.items():
+        if not sch.CASE_ID_RE.match(rid):
+            add("schema_violation")
+            continue
+        if any(f not in ks for f in _RUN_REQUIRED):
+            add("schema_violation")
+        ref_present = "fee_evidence_ref" in ks
+        if (fields.get("run[%s].fee_status" % rid) == "evidence_backed") != ref_present:
+            add("schema_violation")
+        if any(field_counts.get("run[%s].%s" % (rid, f), 0) > 1 for f in ks):
+            add("schema_violation")
+    if "ref" not in run_keys:
+        add("schema_violation")
+
+
+
 def _check_downgrade_codes(fields, field_counts, channel, status, add):
     """Rev 9 C.4 iff, both directions. Listed derivable downgrades must match the printed evidence exactly (extras
     refused for every non-INVALID report); on production S4_COMPLETE every derivable one is also required, because
@@ -232,6 +259,7 @@ def _check_downgrade_codes(fields, field_counts, channel, status, add):
                 run_keys.setdefault(m.group(1), set()).add(m.group(2))
         if not run_keys or any(not {"local_durable", "archive_L1", "replay"} <= ks for ks in run_keys.values()):
             add("schema_violation")
+        _check_run_blocks(fields, field_counts, run_keys, add)
         if not listed or field_counts.get("report.reason_codes") != 1:
             add("schema_violation")             # production COMPLETE always has a downgrade while anchors are disabled
             return

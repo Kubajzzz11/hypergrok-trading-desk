@@ -37,7 +37,34 @@ PROD_HDR = [x.replace("s4.synthetic_report.v1", "s4.report.v1").replace("synthet
             for x in SYN_HDR]
 
 
-PRUN = ["FIELD run[ref].local_durable=ok", "FIELD run[ref].archive_L1=ok", "FIELD run[ref].replay=not_comparable"]
+REF_FIELDS = {"run_id": H, "body_sha256": H, "engine_verdict": "EXPLORATORY", "completed_trades": "31",
+              "open_position_at_end": "false", "volume_label": "exploratory_volume_30_to_99",
+              "layer2_status": "unavailable", "cost_kind": "reference_zero_cost", "fee_bps": "0",
+              "fee_status": "declared_zero_reference", "slippage_bps": "0", "slippage_status": "declared_zero_reference",
+              "funding_cash_flow": "not_modelled", "claim_scope": "assumption_conditional_arithmetic"}
+SC_FIELDS = {**REF_FIELDS, "cost_kind": "assumed_cost_scenario", "fee_bps": "4.5", "fee_status": "unverified_assumed",
+             "slippage_bps": "10", "slippage_status": "assumed"}
+N11_LINE = "NOTICE " + lint.NOTICES["N11"]
+
+
+def complete_run(lines):
+    """Add every spec-mandated run field that a test's partial run block omits (hand-built defaults), plus N11."""
+    lines = list(lines)
+    ids = []
+    for x in lines:
+        m = re.match(r"FIELD run\[([^\]]*)\]\.([A-Za-z_0-9]+)=", x)
+        if m and m.group(1) not in ids:
+            ids.append(m.group(1))
+    for rid in ids:
+        have = {re.match(r"FIELD run\[[^\]]*\]\.([A-Za-z_0-9]+)=", x).group(1) for x in lines
+                if x.startswith("FIELD run[%s]." % rid)}
+        base = REF_FIELDS if rid == "ref" else SC_FIELDS
+        lines += ["FIELD run[%s].%s=%s" % (rid, k, v) for k, v in base.items() if k not in have]
+    return lines + ([N11_LINE] if ids and N11_LINE not in lines else [])
+
+
+PRUN = complete_run(["FIELD run[ref].local_durable=ok", "FIELD run[ref].archive_L1=ok",
+                     "FIELD run[ref].replay=not_comparable"])
 N9 = "NOTICE " + lint.NOTICES["N9"]
 
 
@@ -435,6 +462,7 @@ class CompleteReasonCodes(unittest.TestCase):
         def P(codes, *ls):
             if codes and not any(x.startswith("FIELD run[") for x in ls):
                 ls, codes = (*PRUN, *ls), codes + ",replay_not_comparable"     # F1: a complete run block is required
+            ls = complete_run(ls) if codes else ls
             nine = [N9] if any(x.endswith("archive_L1=ok") for x in ls) else []
             return raw(*PROD_HDR, chron, *([f"FIELD report.reason_codes={codes}"] if codes else []),
                        n("N10"), *nine, *ls)
@@ -516,6 +544,8 @@ class G2ReasonCodeRemediation(unittest.TestCase):
             codes += ",replay_not_comparable"
             n9 = True                               # the default run prints archive_L1=ok, which requires N9
         n9 = n9 or any(x.endswith("archive_L1=ok") for x in ls)
+        if status == "S4_COMPLETE":
+            ls = complete_run(ls)
         rc = [f"FIELD report.reason_codes={codes}"] if codes is not None else []
         ex = (["NOTICE " + lint.NOTICES["N9"]] if n9 else []) + (["NOTICE " + lint.NOTICES["N7"]] if n7 else [])
         return report(*hdr, self.chron, *rc, self.n10, *ex, *ls, hdr=False)
@@ -606,6 +636,44 @@ class G2ReasonCodeRemediation(unittest.TestCase):
         # complete run block: accepted
         self.assertEqual(L(self.prod("anchor_absent")), [])
         # synthetic channel and S4_INSUFFICIENT_DATA are unaffected
+        self.assertEqual(L(report()), [])
+        self.assertEqual(L(self.prod("bars_incomplete", status="S4_INSUFFICIENT_DATA")), [])
+
+    def test_f1abc_reference_run_required_fields_and_ids(self):
+        L = lint.lint_report
+        rc = "anchor_absent,replay_not_comparable"
+
+        def prod_with(run_lines, extra=()):
+            return report(*PROD_HDR, self.chron, f"FIELD report.reason_codes={rc}", self.n10, N9, N11_LINE,
+                          "NOTICE " + lint.NOTICES["N8"], *run_lines, *extra, hdr=False)
+
+        ref = [f"FIELD run[ref].{k}={v}" for k, v in REF_FIELDS.items()]
+        base = ["FIELD run[ref].local_durable=ok", "FIELD run[ref].archive_L1=ok", "FIELD run[ref].replay=not_comparable"]
+        self.assertEqual(L(prod_with(base + ref)), [])
+        # F1a: a lone non-reference run (no run[ref]) is refused
+        sc = [f"FIELD run[sc1].{k}={v}" for k, v in SC_FIELDS.items()]
+        scb = [x.replace("run[ref]", "run[sc1]") for x in base]
+        self.assertIn("schema_violation", L(prod_with(scb + sc)))
+        # F1a: reference run plus a complete scenario run is accepted
+        self.assertEqual(L(prod_with(base + ref + scb + sc)), [])
+        # F1a: duplicate reference-run field lines are refused
+        self.assertIn("schema_violation", L(prod_with(base + ref + ["FIELD run[ref].completed_trades=32"])))
+        # F1b: each mandated per-run field missing in turn is refused (reference and scenario run)
+        for k in REF_FIELDS:
+            self.assertIn("schema_violation", L(prod_with(base + [x for x in ref if f".{k}=" not in x])), k)
+            self.assertIn("schema_violation",
+                          L(prod_with(base + ref + scb + [x for x in sc if f".{k}=" not in x])), k)
+        # F1b: fee_evidence_ref only with evidence_backed (non-null iff)
+        ev = [x for x in ref if ".fee_status=" not in x]
+        self.assertIn("schema_violation", L(prod_with(base + ref + ["FIELD run[ref].fee_evidence_ref=DOC-1"])))
+        self.assertEqual(L(prod_with(base + ev + ["FIELD run[ref].fee_status=evidence_backed",
+                                                  "FIELD run[ref].fee_evidence_ref=DOC-1"])), [])
+        self.assertIn("schema_violation", L(prod_with(base + ev + ["FIELD run[ref].fee_status=evidence_backed"])))
+        # F1c: run ids must follow the closed format (ref | sc<1-3 digits>)
+        for bad in ("gross", "REF", "sc", "sc1000", "r1", ""):
+            badrun = [x.replace("run[ref]", f"run[{bad}]") for x in base + ref]
+            self.assertIn("schema_violation", L(prod_with(base + ref + badrun)), bad)
+        # synthetic and S4_INSUFFICIENT_DATA behaviour is unchanged (no run block required)
         self.assertEqual(L(report()), [])
         self.assertEqual(L(self.prod("bars_incomplete", status="S4_INSUFFICIENT_DATA")), [])
 
