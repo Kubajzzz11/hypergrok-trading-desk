@@ -70,6 +70,17 @@ def _check_fill(f, bars, run_set, fee_rate, adj, errors):
     return True
 
 
+def _expected_snapshot(t, bars, cash, sh, last_close, eq):
+    """The full snapshot schema from replayed state and the bars only: exact keys, nulls and stale list included."""
+    syms = sorted(bars)
+    mv = {s: sh.get(s, 0) * last_close.get(s, 0) for s in syms}
+    return {"date": t, "cash": cash, "shares": {s: sh.get(s, 0) for s in syms},
+            "close_used": {s: last_close.get(s) for s in syms}, "market_value": mv, "equity": eq,
+            "weights": {s: (mv[s] / eq if eq else None) for s in syms},
+            "cash_weight": cash / eq if eq else None,
+            "stale_close": [s for s in syms if sh.get(s, 0) > 0 and t not in bars[s]]}
+
+
 def _reconcile(bars, result, costs):
     errors = []
     rates = _costs(result, costs, errors)
@@ -86,9 +97,9 @@ def _reconcile(bars, result, costs):
     for f in result["fills"]:
         if _check_fill(f, bars, run_set, fee_rate, adj, errors):
             fills.setdefault(f["date"], []).append(f)
-    snaps = {x["date"]: x for x in result.get("snapshots", [])}
-    if len(snaps) != len(run_dates):
-        errors.append("snapshot count does not match the run dates")
+    snaps = result.get("snapshots", [])
+    if [x.get("date") for x in snaps] != run_dates:
+        errors.append("snapshot dates are not the run dates in order")
     ev_split, ev_div, got_split, got_div = [], [], [], []
     for e in result["events"]:
         if e.get("event") == "split":
@@ -125,15 +136,11 @@ def _reconcile(bars, result, costs):
         for s in bars:
             if t in bars[s]:
                 last_close[s] = bars[s][t].close
-        eq = cash + sum((sh.get(s, 0) * last_close.get(s, 0) for s in bars), Decimal(0))
+        eq = cash + sum((sh.get(s, 0) * last_close.get(s, 0) for s in sorted(bars)), Decimal(0))
         if result["equity"][i][1] != eq:
             errors.append(f"equity on {t} does not match recomputed equity")
-        sn = snaps.get(t)
-        if sn is not None:
-            mv = {s: sh.get(s, 0) * last_close.get(s, 0) for s in bars}
-            if (sn["cash"], sn["equity"]) != (cash, eq) or any(
-                    sn["shares"].get(s) != sh.get(s, 0) or sn["market_value"].get(s) != mv[s] for s in bars):
-                errors.append(f"snapshot on {t} does not match replay")
+        if i < len(snaps) and snaps[i] != _expected_snapshot(t, bars, cash, sh, last_close, eq):
+            errors.append(f"snapshot on {t} does not match replay (full schema recomputed)")
     if ev_split != got_split:
         errors.append("split event log does not match replayed splits")
     if ev_div != got_div:
