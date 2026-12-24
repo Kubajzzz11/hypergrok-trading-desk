@@ -145,6 +145,11 @@ class MomentumTrendV1:
         self._prev = {s: Decimal(0) for s in self.symbols}
 
     def __call__(self, date, history):
+        with localcontext() as ctx:  # deterministic precision even when called outside paper_sim.run
+            ctx.prec = 50
+            return self._decide(date, history)
+
+    def _decide(self, date, history):
         hist = {s: history[s] for s in self.symbols if s in history}
         if not is_first_session(date, hist):
             self.diagnostics.append({

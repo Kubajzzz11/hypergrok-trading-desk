@@ -94,6 +94,38 @@ def split_adjusted_closes(bars, symbol, upto):
     return list(reversed(series))
 
 
+class _HistoryBuilder:
+    """Per-date split-adjusted history, value-identical to `split_adjusted_closes` but incremental.
+
+    A symbol with no split (ratio != 1) dated <= t has an adjustment factor of exactly 1 for every bar, so its
+    history is `close / 1` per bar: computed once per bar and appended as dates advance. As soon as such a split
+    is dated <= t, that symbol falls back to the reference function, so split handling is never re-implemented.
+    Each call returns fresh lists (a strategy cannot corrupt later dates). Must be created inside the run's
+    precision context so `close / 1` rounds exactly as the reference would.
+    """
+
+    def __init__(self, bars):
+        self.bars = bars
+        self._dates = {s: sorted(v) for s, v in bars.items()}
+        self._ptr = {s: 0 for s in bars}
+        self._series = {s: [] for s in bars}
+        self._split = {s: False for s in bars}
+
+    def at(self, t):
+        out = {}
+        for s, dates in self._dates.items():
+            i = self._ptr[s]
+            while i < len(dates) and dates[i] <= t:
+                b = self.bars[s][dates[i]]
+                self._split[s] = self._split[s] or b.split != 1
+                self._series[s].append((dates[i], b.close / Decimal(1)))
+                i += 1
+            self._ptr[s] = i
+            if i:
+                out[s] = split_adjusted_closes(self.bars, s, t) if self._split[s] else list(self._series[s])
+        return out
+
+
 def chronological_split(dates, fractions=(Decimal("0.5"), Decimal("0.25"), Decimal("0.25"))):
     """Contiguous train/validation/holdout date lists, in order, no shuffling."""
     dates = sorted(dates)
@@ -176,6 +208,7 @@ def _run(bars, strategy, cash, costs, start, end):
     if not dates:
         raise ValueError("date range selects no bars")
     symbols = sorted(bars)
+    history_builder = _HistoryBuilder(bars)
     adj = costs.price_adj()
     fee = D(costs.fee_bps) / BPS
     shares = {s: Decimal(0) for s in symbols}
@@ -252,7 +285,7 @@ def _run(bars, strategy, cash, costs, start, end):
         eq = cash + sum(shares[s] * last_close.get(s, 0) for s in symbols)
         equity.append((t, eq))
         snapshots.append(_snapshot(t, cash, shares, last_close, bars, symbols, eq))
-        history = {s: split_adjusted_closes(bars, s, t) for s in symbols if any(d <= t for d in bars[s])}
+        history = history_builder.at(t)
         raw = strategy(t, history)
         final = t == dates[-1]
         if raw is None:  # hold: no order, existing positions untouched
