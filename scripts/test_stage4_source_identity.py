@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -116,6 +118,75 @@ class SourceIdentityTest(unittest.TestCase):
         for p in ("../sibling.py", "sub/../../sibling.py"):
             with self.assertRaises(si.SourceIdentityError):
                 si.build_manifest(self.root, [p])
+
+    def test_fails_closed_without_capabilities(self):
+        with mock.patch.object(si, "_have_capabilities", return_value=False):
+            with self.assertRaises(si.SourceIdentityError):
+                si.build_manifest(self.root, ["a.py"])
+        with mock.patch.object(si.os, "supports_dir_fd", set()):
+            self.assertFalse(si._have_capabilities())
+            with self.assertRaises(si.SourceIdentityError):
+                si.build_manifest(self.root, ["a.py"])
+
+    def test_walk_uses_pinned_root_descriptor(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            moved = self.root + "_moved"
+            os.rename(self.root, moved)
+            other = self.root
+            os.mkdir(other)
+            _write(other, "a.py", b"EVIL")
+            digest, size = si._hash_file(fd, "a.py")
+        finally:
+            os.close(fd)
+        self.assertEqual(digest, hashlib.sha256(b"alpha\r\n").hexdigest())
+        self.assertEqual(size, 7)
+
+    def test_intermediate_symlink_dir_refused(self):
+        try:
+            os.symlink(os.path.join(self.root, "sub"), os.path.join(self.root, "dl"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unsupported")
+        with self.assertRaises(si.SourceIdentityError):
+            si.build_manifest(self.root, ["dl/b.py"])
+
+    def test_final_symlink_and_dangling_refused(self):
+        try:
+            os.symlink("a.py", os.path.join(self.root, "fl.py"))
+            os.symlink("nowhere", os.path.join(self.root, "dangling.py"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unsupported")
+        for p in ("fl.py", "dangling.py"):
+            with self.subTest(p=p), self.assertRaises(si.SourceIdentityError):
+                si.build_manifest(self.root, [p])
+
+    def test_fifo_refused_without_blocking(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unsupported")
+        os.mkfifo(os.path.join(self.root, "q.py"))
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(si.SourceIdentityError):
+                si._hash_file(fd, "q.py")
+        finally:
+            os.close(fd)
+
+    def test_identity_mismatch_refused(self):
+        real = os.stat
+
+        def fake(name, *a, **k):
+            r = real(name, *a, **k)
+            return SimpleNamespace(
+                st_mode=r.st_mode, st_dev=r.st_dev, st_ino=r.st_ino + 1
+            )
+
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch.object(si.os, "stat", fake):
+                with self.assertRaises(si.SourceIdentityError):
+                    si._hash_file(fd, "a.py")
+        finally:
+            os.close(fd)
 
 
 if __name__ == "__main__":
