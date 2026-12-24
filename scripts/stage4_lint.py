@@ -162,41 +162,79 @@ def decimal_equal(engine_text, stage4_text):
 CLASSES = ("FIELD", "PROSE", "NOTICE", "ENGINE_DIAG", "ENGINE", "FOOTER")
 
 
-def _check_complete_reason_codes(fields, channel, add):
-    """Rev 9 C.4 converse: S4_COMPLETE carries reason_codes iff a downgrade applied. Only downgrades that follow from
-    printed report fields are demanded; the anchor code is never inferred beyond what D38 fixes (anchors disabled)."""
-    raw = fields.get("report.reason_codes")
-    listed = raw.split(",") if raw else []
-    if channel == "synthetic_test":
-        if "report.reason_codes" in fields:
-            add("schema_violation")             # the synthetic channel has no downgrades
-        return
-    if channel != "production":
-        return
-    if not listed:
-        add("schema_violation")                 # production COMPLETE always has a downgrade while anchors are disabled
-        return
+_RUN_KEY_RE = re.compile(r"^run\[([^\]]*)\]\.([A-Za-z_0-9]+)$")
+_DERIVED_DOWNGRADES = frozenset((
+    "replay_not_run", "replay_not_comparable", "replay_error", "verifier_not_in_registry",
+    "local_durable_not_attempted", "archive_L1_not_attempted", "data_retrospective",
+    "retrospective_layer2_disabled", "chronology_recorded_after_data", "chronology_not_recorded"))
+_ANCHOR_CODES = ("anchor_absent", "anchor_pending", "anchor_verifier_unavailable")
+
+
+def _derived_downgrades(fields, status):
+    """Downgrade codes that follow from printed report fields and the classifier (stage4_schema.classify). The
+    replay record's network_used is const false in s4.replay.v1, so replay_ok depends only on printed fields plus
+    the R0 registry. Anchors are not printed, so anchor codes are handled by the D38 shape rule instead."""
     need = set()
+    runs = {}
     for k, v in fields.items():
-        if k.startswith("run[") and k.endswith("].replay") and v in ("not_run", "not_comparable", "error"):
-            need.add("replay_" + v)
-        if k.startswith("run[") and k.endswith("].local_durable") and v == "not_attempted":
+        m = _RUN_KEY_RE.match(k)
+        if m:
+            runs.setdefault(m.group(1), {})[m.group(2)] = v
+    for r in runs.values():
+        if r.get("replay") in ("not_run", "not_comparable", "error"):
+            need.add("replay_" + r["replay"])
+        if r.get("local_durable") == "not_attempted":
             need.add("local_durable_not_attempted")
-        if k.startswith("run[") and k.endswith("].archive_L1") and v == "not_attempted":
+        if r.get("archive_L1") == "not_attempted":
             need.add("archive_L1_not_attempted")
-    if fields.get("report.data_origin") == "retrospective_exploratory":
+        if r.get("replay") == "equal_local" and fields.get("report.verifier_source_sha256") not in sch.R0_REGISTRY:
+            need.add("verifier_not_in_registry")
+    retro = fields.get("report.data_origin") == "retrospective_exploratory"
+    if retro:
         need.add("data_retrospective")
     chron = fields.get("report.chronology_status")
     if chron == "recorded_after_first_scored_bar":
         need.add("chronology_recorded_after_data")
     elif chron == "not_recorded":
         need.add("chronology_not_recorded")
-    if not need <= set(listed):
-        add("schema_violation")
-    # D38: with anchors disabled exactly one of two shapes applies
-    absent, pending = "anchor_absent" in listed, "anchor_pending" in listed
-    if absent == pending or ("anchor_verifier_unavailable" in listed) != pending:
-        add("schema_violation")
+    if (retro and status == "S4_COMPLETE" and runs
+            and all(r.get("local_durable") == "ok" and r.get("archive_L1") == "ok" and r.get("replay") == "equal_local"
+                    and fields.get("report.verifier_source_sha256") in sch.R0_REGISTRY for r in runs.values())):
+        need.add("retrospective_layer2_disabled")        # classifier: all runs replay_ok under D42 R-A
+    return need
+
+
+def _check_downgrade_codes(fields, field_counts, channel, status, add):
+    """Rev 9 C.4 iff, both directions. Listed derivable downgrades must match the printed evidence exactly (extras
+    refused for every non-INVALID report); on production S4_COMPLETE every derivable one is also required, because
+    the classifier lists exactly the downgrades there (for S4_INSUFFICIENT_DATA it lists only INSUFFICIENT codes).
+    D38: while anchors are disabled the anchor codes are exactly anchor_absent, or anchor_pending together with
+    anchor_verifier_unavailable."""
+    raw = fields.get("report.reason_codes")
+    listed = raw.split(",") if raw else []
+    scope_down = set(sch.CODE_SCOPES["DOWNGRADE"])
+    if channel == "synthetic_test":
+        if status == "S4_COMPLETE" and "report.reason_codes" in fields:
+            add("schema_violation")             # the synthetic channel has no downgrades
+        if any(x in scope_down for x in listed):
+            add("schema_violation")
+        return
+    if channel != "production":
+        return
+    need = _derived_downgrades(fields, status)
+    if status == "S4_COMPLETE":
+        if not listed or field_counts.get("report.reason_codes") != 1:
+            add("schema_violation")             # production COMPLETE always has a downgrade while anchors are disabled
+            return
+        if not need <= set(listed):
+            add("schema_violation")
+    if any(x in _DERIVED_DOWNGRADES and x not in need for x in listed):
+        add("schema_violation")                 # extra downgrade code inconsistent with the printed evidence
+    anchors = [x for x in listed if x in _ANCHOR_CODES]
+    if status == "S4_COMPLETE" or anchors:
+        absent, pending = "anchor_absent" in listed, "anchor_pending" in listed
+        if absent == pending or ("anchor_verifier_unavailable" in listed) != pending:
+            add("schema_violation")
 
 
 def lint_report(text, footer=REPORT_FOOTER):
@@ -344,6 +382,8 @@ def lint_report(text, footer=REPORT_FOOTER):
                 add("schema_violation")
             elif fields["report.chronology_status"] == "not_applicable_synthetic":
                 add("channel_mismatch")
+            elif fields["report.chronology_status"] == "anchored_before_first_scored_bar" and not sch.ANCHOR_ENABLED:
+                add("evidence_claim_without_gates")    # F2/D38: anchored chronology is unreachable while anchors are disabled
         elif "report.chronology_status" in fields and fields["report.chronology_status"] != "not_applicable_synthetic":
             add("channel_mismatch")
     minimal_invalid = fields.get("report.data_status") == "S4_INVALID"
@@ -355,11 +395,17 @@ def lint_report(text, footer=REPORT_FOOTER):
             add("schema_violation")
     # report.reason_codes: comma-separated codes from the closed inventory (one code is a valid list); an INVALID
     # report lists non-contingent INVALID-scope codes, any other report lists INSUFFICIENT/ROW_LEVEL/DOWNGRADE codes
-    if fields.get("report.data_status") == "S4_INSUFFICIENT_DATA" and not fields.get("report.reason_codes"):
-        add("schema_violation")        # Rev 9 C.4: reason_codes is non-empty whenever data_status is not S4_COMPLETE
     status = fields.get("report.data_status")
-    if status == "S4_COMPLETE":
-        _check_complete_reason_codes(fields, channel, add)
+    rc_count = field_counts.get("report.reason_codes", 0)
+    if rc_count > 1:
+        add("schema_violation")        # F5: exactly one report.reason_codes line, in every branch (INVALID included)
+    if status == "S4_INSUFFICIENT_DATA":
+        if rc_count != 1 or not fields.get("report.reason_codes"):
+            add("schema_violation")    # Rev 9 C.4: reason_codes is non-empty whenever data_status is not S4_COMPLETE
+        elif not any(x in sch.CODE_SCOPES["INSUFFICIENT"] for x in fields["report.reason_codes"].split(",")):
+            add("schema_violation")    # F3: at least one INSUFFICIENT-scope code; DOWNGRADE/ROW_LEVEL alone is not enough
+    if status in ("S4_COMPLETE", "S4_INSUFFICIENT_DATA"):
+        _check_downgrade_codes(fields, field_counts, channel, status, add)
     if "report.reason_codes" in fields:
         listed = fields["report.reason_codes"].split(",")
         if minimal_invalid:

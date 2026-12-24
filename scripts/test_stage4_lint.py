@@ -316,9 +316,17 @@ class EngineBlock(unittest.TestCase):
         anch = "FIELD report.chronology_status=anchored_before_first_scored_bar"
         P = lambda *ls: report(*PROD_HDR, "FIELD report.reason_codes=anchor_absent", *ls, hdr=False)  # noqa: E731
         self.assertIn("schema_violation", lint.lint_report(P(chron)))
-        self.assertIn("schema_violation", lint.lint_report(P(anch, n("N10"))))
-        self.assertIn("schema_violation", lint.lint_report(P(anch)))
-        self.assertEqual(lint.lint_report(P(anch, n("N13"))), [])
+        # D38: anchored chronology is refused while anchors are disabled; the N13 rule is exercised with the
+        # constant patched in-process (synthetic text only, no verifier exists)
+        self.assertIn("evidence_claim_without_gates", lint.lint_report(P(anch, n("N13"))))
+        saved = sch.ANCHOR_ENABLED
+        sch.ANCHOR_ENABLED = True
+        try:
+            self.assertIn("schema_violation", lint.lint_report(P(anch, n("N10"))))
+            self.assertIn("schema_violation", lint.lint_report(P(anch)))
+            self.assertEqual(lint.lint_report(P(anch, n("N13"))), [])
+        finally:
+            sch.ANCHOR_ENABLED = saved
         self.assertEqual(lint.lint_report(P(chron, n("N10"))), [])
         metric = "ENGINE completed_trades: 31"
         self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[R2]), metric)))
@@ -386,7 +394,8 @@ class EngineBlock(unittest.TestCase):
         ins = [x for x in SYN_HDR if "data_status" not in x] + ["FIELD report.data_status=S4_INSUFFICIENT_DATA",
                                                                  "NOTICE " + lint.NOTICES["N12"]]
         rep = lambda codes: report(*ins, "FIELD report.reason_codes=" + codes, hdr=False)  # noqa: E731
-        self.assertEqual(lint.lint_report(rep("bars_incomplete,replay_not_run")), [])
+        self.assertEqual(lint.lint_report(rep("bars_incomplete")), [])
+        self.assertIn("schema_violation", lint.lint_report(rep("bars_incomplete,replay_not_run")))   # synthetic: no downgrades
         self.assertIn("schema_violation", lint.lint_report(rep("replay_mismatch")))
         self.assertIn("schema_violation", lint.lint_report(rep("anchor_expired")))
 
@@ -479,6 +488,110 @@ class IdentityAndReasonCodes(unittest.TestCase):
             self.assertIsNone(rx.fullmatch("Verdict: EXPLORATORY\n"))
         self.assertIsNone(lint.CONFIG_HASH_RE.fullmatch("Config sha256: " + H + "\n"))
         self.assertIsNotNone(lint.CONFIG_HASH_RE.fullmatch("Config sha256: " + H))
+
+
+class G2ReasonCodeRemediation(unittest.TestCase):
+    """F1-F5 regression tests (hand-built synthetic text only). Anchors stay disabled (D38); the R0 registry is empty."""
+
+    chron = "FIELD report.chronology_status=recorded_before_first_scored_bar_unverified"
+    n10 = "NOTICE " + lint.NOTICES["N10"]
+
+    def prod(self, codes, *ls, status="S4_COMPLETE", n9=False, n7=False):
+        hdr = [x.replace("S4_COMPLETE", status) for x in PROD_HDR]
+        rc = [f"FIELD report.reason_codes={codes}"] if codes is not None else []
+        ex = (["NOTICE " + lint.NOTICES["N9"]] if n9 else []) + (["NOTICE " + lint.NOTICES["N7"]] if n7 else [])
+        return report(*hdr, self.chron, *rc, self.n10, *ex, *ls, hdr=False)
+
+    def test_f1_extra_and_missing_derivable_downgrades(self):
+        L = lint.lint_report
+        self.assertEqual(L(self.prod("anchor_absent")), [])
+        # extras inconsistent with printed evidence are refused
+        for extra in ("replay_not_run", "replay_error", "local_durable_not_attempted", "archive_L1_not_attempted",
+                      "data_retrospective", "chronology_not_recorded", "verifier_not_in_registry",
+                      "retrospective_layer2_disabled"):
+            self.assertIn("schema_violation", L(self.prod("anchor_absent," + extra)), extra)
+        # a run replay value derives replay_<value>; the other values and codes are extras
+        run = "FIELD run[ref].replay=not_comparable"
+        self.assertIn("schema_violation", L(self.prod("anchor_absent,replay_not_run", run)))
+        self.assertEqual(L(self.prod("anchor_absent,replay_not_comparable", run)), [])
+        self.assertIn("schema_violation", L(self.prod("anchor_absent", run)))
+        # verifier_not_in_registry: replay equal_local while the (empty) registry cannot contain the printed hash
+        eq = ["FIELD run[ref].replay=equal_local", f"FIELD report.verifier_source_sha256={H}"]
+        self.assertIn("schema_violation", L(self.prod("anchor_absent", *eq, n7=True)))
+        self.assertEqual(L(self.prod("anchor_absent,verifier_not_in_registry", *eq, n7=True)), [])
+        # absent printed hash is also not in the registry
+        self.assertEqual(L(self.prod("anchor_absent,verifier_not_in_registry", eq[0], n7=True)), [])
+        # D38 alternatives preserved exactly
+        self.assertEqual(L(self.prod("anchor_pending,anchor_verifier_unavailable")), [])
+        for bad in ("anchor_pending", "anchor_absent,anchor_pending,anchor_verifier_unavailable",
+                    "anchor_verifier_unavailable"):
+            self.assertIn("schema_violation", L(self.prod(bad)), bad)
+
+    def test_f1_retrospective_layer2_disabled_trigger(self):
+        L = lint.lint_report
+        retro = "FIELD report.data_origin=retrospective_exploratory"
+        runs = ["FIELD run[ref].local_durable=ok", "FIELD run[ref].archive_L1=ok", "FIELD run[ref].replay=equal_local",
+                f"FIELD report.verifier_source_sha256={H}"]
+        # empty registry: replay_ok can never hold, so retrospective_layer2_disabled is always an extra code
+        self.assertIn("schema_violation", L(self.prod("anchor_absent,data_retrospective,verifier_not_in_registry,"
+                                                      "retrospective_layer2_disabled", retro, *runs, n7=True, n9=True)))
+        self.assertEqual(L(self.prod("anchor_absent,data_retrospective,verifier_not_in_registry", retro, *runs,
+                                     n7=True, n9=True)), [])
+        # with a registry holding the printed hash (patched in-process) the code becomes required, not verifier_not_in_registry
+        saved = sch.R0_REGISTRY
+        sch.R0_REGISTRY = frozenset((H,))
+        try:
+            self.assertIn("schema_violation", L(self.prod("anchor_absent,data_retrospective", retro, *runs, n7=True, n9=True)))
+            self.assertEqual(L(self.prod("anchor_absent,data_retrospective,retrospective_layer2_disabled", retro, *runs,
+                                         n7=True, n9=True)), [])
+            self.assertIn("schema_violation", L(self.prod("anchor_absent,data_retrospective,"
+                                                          "retrospective_layer2_disabled,verifier_not_in_registry",
+                                                          retro, *runs, n7=True, n9=True)))
+            # forward origin never carries it
+            self.assertIn("schema_violation", L(self.prod("anchor_absent,retrospective_layer2_disabled", *runs,
+                                                          n7=True, n9=True)))
+        finally:
+            sch.R0_REGISTRY = saved
+
+    def test_f2_anchored_chronology_refused_while_disabled(self):
+        L = lint.lint_report
+        self.assertFalse(sch.ANCHOR_ENABLED)
+        anch = "FIELD report.chronology_status=anchored_before_first_scored_bar"
+        rep = report(*PROD_HDR, anch, "FIELD report.reason_codes=anchor_absent", "NOTICE " + lint.NOTICES["N13"], hdr=False)
+        self.assertIn("evidence_claim_without_gates", L(rep))
+        # permitted unverified / retrospective chronology semantics are unchanged
+        for c, n in (("recorded_before_first_scored_bar_unverified", "N10"), ("recorded_after_first_scored_bar", "N10"),
+                     ("not_recorded", "N10")):
+            codes = {"recorded_after_first_scored_bar": "chronology_recorded_after_data",
+                     "not_recorded": "chronology_not_recorded"}.get(c)
+            rc = "anchor_absent" + ("," + codes if codes else "")
+            self.assertEqual(L(report(*PROD_HDR, "FIELD report.chronology_status=" + c, "FIELD report.reason_codes=" + rc,
+                                      "NOTICE " + lint.NOTICES[n], hdr=False)), [], c)
+
+    def test_f3_insufficient_needs_an_insufficient_scope_code(self):
+        L = lint.lint_report
+        for only in ("replay_not_run", "volume_floor_scenario", "anchor_absent", "replay_not_run,volume_floor_scenario"):
+            self.assertIn("schema_violation", L(self.prod(only, "FIELD run[ref].replay=not_run", status="S4_INSUFFICIENT_DATA")), only)
+        self.assertEqual(L(self.prod("bars_incomplete,replay_not_run", "FIELD run[ref].replay=not_run",
+                                     status="S4_INSUFFICIENT_DATA")), [])
+        self.assertEqual(L(self.prod("bars_incomplete", status="S4_INSUFFICIENT_DATA")), [])
+        # an INSUFFICIENT report still refuses a downgrade code its printed evidence does not support
+        self.assertIn("schema_violation", L(self.prod("bars_incomplete,replay_not_run", status="S4_INSUFFICIENT_DATA")))
+
+    def test_f5_exactly_one_reason_codes_line_in_every_branch(self):
+        L = lint.lint_report
+        dup = "FIELD report.reason_codes=anchor_absent"
+        self.assertIn("schema_violation", L(self.prod("anchor_absent", dup)))                                  # COMPLETE
+        self.assertIn("schema_violation", L(self.prod("bars_incomplete", "FIELD report.reason_codes=bars_incomplete",
+                                                      status="S4_INSUFFICIENT_DATA")))                         # INSUFFICIENT
+        self.assertIn("schema_violation", L(self.prod(None, status="S4_INSUFFICIENT_DATA")))                   # absent
+        inv = ["FIELD report.schema_id=s4.report.v1", "FIELD report.channel=production", f"FIELD report.prereg_sha256={H}",
+               "FIELD report.data_status=S4_INVALID", "FIELD report.reason_codes=schema_violation"]
+        self.assertEqual(L(report(*inv, hdr=False)), [])
+        self.assertIn("schema_violation", L(report(*inv, "FIELD report.reason_codes=replay_mismatch", hdr=False)))
+        self.assertIn("schema_violation", L(report(*inv, inv[-1], hdr=False)))
+        # synthetic COMPLETE with a (single) reason_codes line is still refused
+        self.assertIn("schema_violation", L(report("FIELD report.reason_codes=anchor_absent")))
 
 
 if __name__ == "__main__":
