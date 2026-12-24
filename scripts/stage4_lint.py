@@ -217,6 +217,9 @@ def _check_run_consistency(fields, run_keys, status, add):
     assumed_cost_scenario; completed_trades matches volume_label (29 below_30, 30 and 99 exploratory, 100 reached);
     S4_COMPLETE needs the reference run at 30 or more completed trades. Malformed values are refused."""
     for rid in run_keys:
+        rid_v, bsha = fields.get("run[%s].run_id" % rid), fields.get("run[%s].body_sha256" % rid)
+        if rid_v is not None and bsha is not None and not sch.run_identity_ok(rid_v, bsha):
+            add("provenance_contradiction")
         kind = fields.get("run[%s].cost_kind" % rid)
         if kind is not None and kind != ("reference_zero_cost" if rid == "ref" else "assumed_cost_scenario"):
             add("schema_violation")

@@ -139,6 +139,7 @@ python3 scripts/test_stage3_evidence.py
 python3 scripts/test_stage4_schema.py
 python3 scripts/test_stage4_lint.py
 python3 scripts/test_stage4_planner.py
+python3 scripts/test_stage4_replay.py
 python3 scripts/test_backtest_pout_golden.py
 python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py

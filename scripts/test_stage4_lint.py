@@ -37,7 +37,7 @@ PROD_HDR = [x.replace("s4.synthetic_report.v1", "s4.report.v1").replace("synthet
             for x in SYN_HDR]
 
 
-REF_FIELDS = {"run_id": H, "body_sha256": H, "engine_verdict": "EXPLORATORY", "completed_trades": "31",
+REF_FIELDS = {"run_id": "run-" + H[:32], "body_sha256": H, "engine_verdict": "EXPLORATORY", "completed_trades": "31",
               "open_position_at_end": "false", "volume_label": "exploratory_volume_30_to_99",
               "layer2_status": "unavailable", "cost_kind": "reference_zero_cost", "fee_bps": "0",
               "fee_status": "declared_zero_reference", "slippage_bps": "0", "slippage_status": "declared_zero_reference",
@@ -739,6 +739,18 @@ class G2ReasonCodeRemediation(unittest.TestCase):
         self.assertIn("schema_violation", L(report(*inv, inv[-1], hdr=False)))
         # synthetic COMPLETE with a (single) reason_codes line is still refused
         self.assertIn("schema_violation", L(report("FIELD report.reason_codes=anchor_absent")))
+
+
+class RunIdentityTest(unittest.TestCase):
+    def test_run_id_must_derive_from_body_sha256(self):
+        def codes(rid):
+            out = []
+            lint._check_run_consistency({"run[ref].run_id": rid, "run[ref].body_sha256": H}, ["ref"],
+                                        "S4_INSUFFICIENT_DATA", out.append)
+            return out
+        self.assertNotIn("provenance_contradiction", codes("run-" + H[:32]))
+        self.assertIn("provenance_contradiction", codes("run-" + "b" * 32))
+        self.assertIn("provenance_contradiction", codes(H))
 
 
 if __name__ == "__main__":

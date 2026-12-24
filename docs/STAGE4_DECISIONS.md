@@ -146,3 +146,26 @@ Only `no_losing_trades` and `no_open_position` may appear inside `unavailable(..
 | B8 | `decision_index`, `ln`, strategy hash | The index type and the engine hash path are supported by source. Python `Decimal.ln` rounding is unverified and the engine has no `ln` call. The preregistered strategy hash must reuse the engine routine. Both are S4-4 and S4-1 obligations |
 
 Gates: G0, P1 and G1 are complete. S4-1 is implemented and remains under G2 review; G2 is not accepted. Later phases (S4-2+) are not authorized.
+
+## S4-3a: replay record contract (pure helpers only)
+
+Implemented as pure schema and helpers in `scripts/stage4_replay.py` and `scripts/stage4_schema.py`. No replay is run,
+and nothing imports the engine, run store or archive code. R0_REGISTRY stays empty, so no higher evidence class is
+reachable. P-2 (source hashing scheme) and D41 remain open.
+
+- D36: the replay result is a separate, immutable, content-addressed `s4.replay.v1` record. The run store is unchanged.
+- Identity: `run_id = run-<first 32 lowercase hex of body_sha256>`; `run_body_sha256` is the full run store body hash.
+  Compatibility change: report `run[id].run_id` and replay `run_id` are now this type (previously 64-hex). A derivation
+  mismatch is `provenance_contradiction`.
+- `replayed_body_sha256` is hex64 or null: non-null for `equal_local` and `mismatch`, equal to `run_body_sha256` iff
+  `equal_local`. `first_diff_field` is non-null iff `mismatch`. `network_used` is false. `runtime_id` is
+  `sha256:<hex64>` of the canonical runtime block.
+- Runtime equality is strict, field for field (Python, Decimal, OS, architecture, informational fields); any difference
+  is not_comparable. Comparison covers the full canonical envelope with no masking; paths are ASCII, at most 200
+  characters, `envelope.<key>` for envelope differences.
+- Failure mapping, no new codes: stored decode/hash/derivation failure local_durable_failed; report identity
+  disagreement provenance_contradiction; archive failure archive_L1_failed; comparable bytes differ replay_mismatch
+  (INVALID); runtime differs replay_not_comparable, exception replay_error, no verifier run replay_not_run, unregistered
+  verifier verifier_not_in_registry (all downgrades).
+- D39: higher evidence needs an actual registered verifier invoked in the same job; a supplied record is display only
+  (replay_not_run).

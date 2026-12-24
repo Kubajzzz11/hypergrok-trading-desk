@@ -215,12 +215,14 @@ class Objects(unittest.TestCase):
         self.assertIn("schema_violation", sch.validate_prereg(p)[0])
 
     def test_replay_record(self):
-        r = {"run_id": H, "run_body_sha256": H, "verifier_id": "v", "verifier_source_sha256": H, "runtime_id": "py",
+        r = {"schema_id": "s4.replay.v1", "run_id": "run-" + H[:32], "run_body_sha256": H, "replayed_body_sha256": H,
+             "verifier_id": "v", "verifier_source_sha256": H, "runtime_id": "sha256:" + H,
              "replay_result": "equal_local", "first_diff_field": None, "network_used": False, "performed_at_ms": 1}
         self.assertEqual(sch.validate_replay_record(r), [])
         self.assertTrue(sch.validate_replay_record({**r, "network_used": True}))
         self.assertTrue(sch.validate_replay_record({**r, "replay_result": "mismatch"}))
-        self.assertEqual(sch.validate_replay_record({**r, "replay_result": "mismatch", "first_diff_field": "x"}), [])
+        self.assertEqual(sch.validate_replay_record({**r, "replay_result": "mismatch", "first_diff_field": "x",
+                                                     "replayed_body_sha256": "d" * 64}), [])
         self.assertTrue(sch.validate_replay_record({**r, "replay_result": "not_run"}))
 
     def test_synth_wrapper_and_validator_context(self):

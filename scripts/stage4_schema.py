@@ -81,6 +81,8 @@ def unavailable_marker_ok(text, allowed):
 
 # ---- key rules (Rev 10 section 1) ------------------------------------------------------------------------
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+RUN_ID_RE = re.compile(r"run-[0-9a-f]{32}")
+RUNTIME_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 CASE_ID_RE = re.compile(r"^(ref|sc[0-9]{1,3})$")
 SLICE_ID_RE = re.compile(r"^sl[0-9]{1,3}$")
@@ -197,7 +199,7 @@ REPORT_INVENTORY = {
     "report.verifier_in_r0_registry": BOOL,
     "diag.bars_expected": INT, "diag.bars_observed": INT, "diag.bars_missing": STR, "diag.bars_duplicate": STR,
     "diag.bars_off_grid": STR, "diag.provenance_missing": STR,
-    _RUN + "run_id": HEX, _RUN + "body_sha256": HEX,
+    _RUN + "run_id": ("re", RUN_ID_RE), _RUN + "body_sha256": HEX,
     _RUN + "local_durable": _enum(STORE_STATES), _RUN + "archive_L1": _enum(STORE_STATES),
     _RUN + "replay": _enum(REPLAY_STATES), _RUN + "engine_verdict": _enum(ENGINE_VERDICTS),
     _RUN + "completed_trades": INT, _RUN + "open_position_at_end": BOOL,
@@ -409,15 +411,41 @@ def validate_prereg(p):
     return _dedupe(codes), refusals
 
 
+def run_id_from_body_sha256(body_sha256):
+    """D36: run_id = run-<first 32 lowercase hex of the runstore body_sha256>. Pure derivation, no I/O."""
+    if not (isinstance(body_sha256, str) and HEX64_RE.fullmatch(body_sha256)):
+        raise ValueError("body_sha256 must be 64 lowercase hex")
+    return "run-" + body_sha256[:32]
+
+
+def run_identity_ok(run_id, body_sha256):
+    """True iff both are well formed and run_id is derived from body_sha256 (mismatch is provenance_contradiction)."""
+    try:
+        return run_id == run_id_from_body_sha256(body_sha256)
+    except ValueError:
+        return False
+
+
 def validate_replay_record(r):
-    spec = {"run_id": (HEX, False), "run_body_sha256": (HEX, False), "verifier_id": (STR, False),
-            "verifier_source_sha256": (HEX, False), "runtime_id": (STR, False),
+    """s4.replay.v1: separate immutable content-addressed record (D36); the run store is unchanged."""
+    spec = {"schema_id": (_const("s4.replay.v1"), False), "run_id": (("re", RUN_ID_RE), False),
+            "run_body_sha256": (HEX, False), "replayed_body_sha256": (HEX, True), "verifier_id": (STR, False),
+            "verifier_source_sha256": (HEX, False), "runtime_id": (("re", RUNTIME_ID_RE), False),
             "replay_result": (_enum(REPLAY_RESULTS), False), "first_diff_field": (STR, True),
             "network_used": (_const(False), False), "performed_at_ms": (INT, False)}
     codes = _closed(r, spec)
-    if not codes and (r["replay_result"] == "mismatch") != (r["first_diff_field"] is not None):
+    if codes:
+        return codes
+    if not run_identity_ok(r["run_id"], r["run_body_sha256"]):
+        codes.append("provenance_contradiction")
+    res, rb = r["replay_result"], r["replayed_body_sha256"]
+    if (res == "mismatch") != (r["first_diff_field"] is not None):
         codes.append("schema_violation")
-    return codes
+    if (res in ("equal_local", "mismatch")) != (rb is not None):
+        codes.append("schema_violation")
+    elif rb is not None and (rb == r["run_body_sha256"]) != (res == "equal_local"):
+        codes.append("schema_violation")
+    return _dedupe(codes)
 
 
 def validate_synth_harness(w):
