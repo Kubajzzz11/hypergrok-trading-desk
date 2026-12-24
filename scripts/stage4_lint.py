@@ -278,9 +278,24 @@ def lint_report(text, footer=REPORT_FOOTER):
     # mandatory report header: any report carrying FIELD lines needs exactly one valid channel; production needs
     # exactly one chronology_status (never the synthetic-only value); synthetic may only carry the synthetic value
     channel = fields.get("report.channel")
-    if fields:
+    # every report (including empty, footer-only and FIELD-free input) needs the spec's mandatory header exactly
+    # once: non-INVALID reports carry the six always-required fields; an S4_INVALID report is the minimal form
+    required = ("report.schema_id", "report.channel", "report.prereg_sha256", "report.data_status")
+    if fields.get("report.data_status") == "S4_INVALID":
+        required += ("report.reason_codes",)
+    else:
+        required += ("report.return_verification", "report.trade_readiness")
+    if any(field_counts.get(k) != 1 for k in required):
+        add("schema_violation")
+    sid = fields.get("report.schema_id")
+    if channel in sch.CHANNELS and sid in ("s4.report.v1", "s4.synthetic_report.v1"):
+        if sid != ("s4.report.v1" if channel == "production" else "s4.synthetic_report.v1"):
+            add("channel_mismatch")
+    if True:
         if field_counts.get("report.channel") != 1 or channel not in sch.CHANNELS:
             add("schema_violation")
+        elif channel == "production" and fields.get("report.data_status") == "S4_INVALID":
+            pass                                   # minimal INVALID form: no chronology required
         elif channel == "production":
             if field_counts.get("report.chronology_status") != 1 or fields["report.chronology_status"] not in sch.CHRONOLOGY:
                 add("schema_violation")
@@ -290,7 +305,8 @@ def lint_report(text, footer=REPORT_FOOTER):
             add("channel_mismatch")
     if channel == "synthetic_test":
         need_n.add("N12")
-    elif channel == "production" and fields.get("report.chronology_status") in sch.CHRONOLOGY:
+    elif channel == "production" and fields.get("report.data_status") != "S4_INVALID" \
+            and fields.get("report.chronology_status") in sch.CHRONOLOGY:
         need_n.add("N13" if fields["report.chronology_status"] == "anchored_before_first_scored_bar" else "N10")
     if not need_n <= notices_seen:
         add("schema_violation")

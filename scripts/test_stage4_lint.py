@@ -30,8 +30,16 @@ def assigned_literal(source, name):
     raise AssertionError(f"{name} not found")
 
 
-def report(*lines, footer=True):
-    out = list(lines)
+SYN_HDR = ["FIELD report.schema_id=s4.synthetic_report.v1", "FIELD report.channel=synthetic_test",
+           f"FIELD report.prereg_sha256={H}", "FIELD report.data_status=S4_COMPLETE",
+           "FIELD report.return_verification=not_established", "FIELD report.trade_readiness=NOT_ASSESSED"]
+PROD_HDR = [x.replace("s4.synthetic_report.v1", "s4.report.v1").replace("synthetic_test", "production")
+            for x in SYN_HDR]
+
+
+def report(*lines, footer=True, hdr=True):
+    """Valid synthetic header (and N12) is prepended unless hdr=False; header tests build their own."""
+    out = (SYN_HDR + ["NOTICE " + lint.NOTICES["N12"]] if hdr else []) + list(lines)
     if footer:
         out.append("FOOTER " + FOOT)
     return "\n".join(out)
@@ -179,8 +187,8 @@ class FooterAndVocabulary(unittest.TestCase):
         self.assertIn("schema_violation", lint.lint_report(7))
 
     def test_field_lines(self):
-        rep = lambda *ls: report("FIELD report.channel=synthetic_test", "NOTICE " + lint.NOTICES["N12"], *ls)  # noqa: E731
-        self.assertEqual(lint.lint_report(rep("FIELD report.data_status=S4_COMPLETE")), [])
+        rep = lambda *ls: report(*ls)  # noqa: E731
+        self.assertEqual(lint.lint_report(rep("FIELD report.funding_requested=false")), [])
         self.assertIn("schema_violation", lint.lint_report(rep("FIELD report.data_status=bogus")))
         self.assertIn("forbidden_field", lint.lint_report(rep("FIELD p_value=0.01")))
         self.assertIn("forbidden_field", lint.lint_report(rep("FIELD run[ref].net_pnl=1")))
@@ -298,48 +306,67 @@ class EngineBlock(unittest.TestCase):
         n = lambda k: "NOTICE " + lint.NOTICES[k]  # noqa: E731
         cases = [("FIELD run[ref].replay=equal_local", "N7"), ("FIELD run[ref].archive_L1=ok", "N9"),
                  ("FIELD run[ref].volume_label=below_30", "N11"),
-                 ("FIELD run[sc1].cost_kind=assumed_cost_scenario", "N8"),
-                 ("FIELD report.channel=synthetic_test", "N12"),
-                 ("FIELD report.channel=production", None)]
+                 ("FIELD run[sc1].cost_kind=assumed_cost_scenario", "N8")]
         for line, need in cases:
-            if need is None:
-                continue
-            hdr = [] if "report.channel" in line else ["FIELD report.channel=synthetic_test", n("N12")]
-            self.assertIn("schema_violation", lint.lint_report(report(*hdr, line)), line)
-            self.assertEqual(lint.lint_report(report(*hdr, line, n(need))), [], line)
+            self.assertIn("schema_violation", lint.lint_report(report(line)), line)
+            self.assertEqual(lint.lint_report(report(line, n(need))), [], line)
+        # N12 is required in the synthetic channel
+        self.assertIn("schema_violation", lint.lint_report("\n".join(SYN_HDR + ["FOOTER " + FOOT])))
         chron = "FIELD report.chronology_status=recorded_before_first_scored_bar_unverified"
-        prod = "FIELD report.channel=production"
-        self.assertIn("schema_violation", lint.lint_report(report(prod, chron)))
         anch = "FIELD report.chronology_status=anchored_before_first_scored_bar"
-        self.assertIn("schema_violation", lint.lint_report(report(prod, anch, n("N10"))))
-        self.assertIn("schema_violation", lint.lint_report(report(prod, anch)))
-        self.assertEqual(lint.lint_report(report(prod, anch, n("N13"))), [])
-        self.assertEqual(lint.lint_report(report(prod, chron, n("N10"))), [])
+        P = lambda *ls: report(*PROD_HDR, *ls, hdr=False)  # noqa: E731
+        self.assertIn("schema_violation", lint.lint_report(P(chron)))
+        self.assertIn("schema_violation", lint.lint_report(P(anch, n("N10"))))
+        self.assertIn("schema_violation", lint.lint_report(P(anch)))
+        self.assertEqual(lint.lint_report(P(anch, n("N13"))), [])
+        self.assertEqual(lint.lint_report(P(chron, n("N10"))), [])
         metric = "ENGINE completed_trades: 31"
         self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[R2]), metric)))
         self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2]), metric, n("N6"))), [])
 
     def test_mandatory_header_fields(self):
         n = lambda k: "NOTICE " + lint.NOTICES[k]  # noqa: E731
-        prod = "FIELD report.channel=production"
-        syn = "FIELD report.channel=synthetic_test"
+        raw = lambda *ls: report(*ls, hdr=False)  # noqa: E731
         chron = "FIELD report.chronology_status=not_recorded"
-        # FIELD lines without a channel
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.data_status=S4_COMPLETE")))
-        # duplicate or invalid channel
-        self.assertIn("schema_violation", lint.lint_report(report(prod, prod, chron, n("N10"))))
-        self.assertIn("schema_violation", lint.lint_report(report("FIELD report.channel=other")))
-        # production without / with duplicate chronology_status
-        self.assertIn("schema_violation", lint.lint_report(report(prod, n("N10"))))
-        self.assertIn("schema_violation", lint.lint_report(report(prod, chron, chron, n("N10"))))
-        # synthetic-only chronology value in production, and production values in synthetic
         bad = "FIELD report.chronology_status=not_applicable_synthetic"
-        self.assertIn("channel_mismatch", lint.lint_report(report(prod, bad, n("N10"))))
-        self.assertIn("channel_mismatch", lint.lint_report(report(syn, chron, n("N12"))))
-        # valid forms
-        self.assertEqual(lint.lint_report(report(prod, chron, n("N10"))), [])
-        self.assertEqual(lint.lint_report(report(syn, n("N12"))), [])
-        self.assertEqual(lint.lint_report(report(syn, bad, n("N12"))), [])
+        P = lambda *ls: raw(*PROD_HDR, *ls)  # noqa: E731
+        S = lambda *ls: raw(*SYN_HDR, n("N12"), *ls)  # noqa: E731
+        # valid complete headers
+        self.assertEqual(lint.lint_report(P(chron, n("N10"))), [])
+        self.assertEqual(lint.lint_report(S()), [])
+        self.assertEqual(lint.lint_report(S(bad)), [])
+        # each required field missing, in both channels
+        for hdr, tail in ((SYN_HDR, [n("N12")]), (PROD_HDR, [chron, n("N10")])):
+            for i in range(len(hdr)):
+                part = hdr[:i] + hdr[i + 1:]
+                self.assertIn("schema_violation", lint.lint_report(raw(*part, *tail)), hdr[i])
+        # duplicates
+        self.assertIn("schema_violation", lint.lint_report(S(SYN_HDR[3])))
+        self.assertIn("schema_violation", lint.lint_report(P(PROD_HDR[1], chron, n("N10"))))
+        # invalid channel value, schema_id/channel pairing
+        self.assertIn("schema_violation", lint.lint_report(raw(*[x if "channel" not in x else "FIELD report.channel=other" for x in SYN_HDR], n("N12"))))
+        wrong = [x.replace("s4.synthetic_report.v1", "s4.report.v1") for x in SYN_HDR]
+        self.assertIn("channel_mismatch", lint.lint_report(raw(*wrong, n("N12"))))
+        wrong = [x.replace("s4.report.v1", "s4.synthetic_report.v1") for x in PROD_HDR]
+        self.assertIn("channel_mismatch", lint.lint_report(raw(*wrong, chron, n("N10"))))
+        # production chronology: missing, duplicate, synthetic-only value; synthetic with a production value
+        self.assertIn("schema_violation", lint.lint_report(P(n("N10"))))
+        self.assertIn("schema_violation", lint.lint_report(P(chron, chron, n("N10"))))
+        self.assertIn("channel_mismatch", lint.lint_report(P(bad, n("N10"))))
+        self.assertIn("channel_mismatch", lint.lint_report(S(chron)))
+        # minimal S4_INVALID form: no return_verification / trade_readiness needed, reason_codes needed
+        inv = ["FIELD report.schema_id=s4.report.v1", "FIELD report.channel=production", f"FIELD report.prereg_sha256={H}",
+               "FIELD report.data_status=S4_INVALID", "FIELD report.reason_codes=schema_violation"]
+        self.assertEqual(lint.lint_report(raw(*inv)), [])
+        self.assertIn("schema_violation", lint.lint_report(raw(*inv[:-1])))
+
+    def test_empty_footer_only_and_field_free_inputs_are_refused(self):
+        self.assertIn("schema_violation", lint.lint_report(""))
+        self.assertIn("schema_violation", lint.lint_report("FOOTER " + FOOT))
+        self.assertIn("schema_violation", lint.lint_report(report("PROSE x", hdr=False)))
+        self.assertIn("schema_violation", lint.lint_report(report("NOTICE " + lint.NOTICES["N12"], hdr=False)))
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(reasons=[R2]), hdr=False)))
+        self.assertEqual(lint.lint_report(report(*engine_block(reasons=[R2]))), [])
 
     def test_incomplete_reports_and_unknown_verdict(self):
         full = engine_block(reasons=[R2])
