@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR, localcontext
 
 BPS = Decimal(10000)
+SIM_SCHEMA_VERSION = "paper_sim_v2"  # v2: requested/filled quantities, skip reasons, decision status, snapshots
 
 
 def D(x):
@@ -136,7 +137,7 @@ def _run(bars, strategy, cash, costs, start, end):
     shares = {s: Decimal(0) for s in symbols}
     last_close = {}
     pending = None  # (decision_date, weights)
-    decisions, fills, events, equity = [], [], [], []
+    decisions, fills, events, equity, snapshots = [], [], [], [], []
     initial = cash
 
     for t in dates:
@@ -163,7 +164,9 @@ def _run(bars, strategy, cash, costs, start, end):
             opens = {s: bars[s][t].open for s in symbols if t in bars[s]}
             for s in sorted(set(weights) | {x for x in symbols if shares[x] > 0}):
                 if s not in opens and (weights.get(s, 0) > 0 or shares[s] > 0):
-                    events.append({"date": t, "symbol": s, "event": "skipped_missing_bar"})
+                    events.append({"date": t, "symbol": s, "event": "skipped_missing_bar",
+                                   "reason": "no_bar_on_fill_date", "requested_shares": None,
+                                   "filled_shares": Decimal(0)})
             eq_open = cash + sum(shares[s] * (opens.get(s) or last_close.get(s, 0)) for s in symbols)
             target = {}
             for s in symbols:
@@ -183,7 +186,9 @@ def _run(bars, strategy, cash, costs, start, end):
                         px = opens[s] * (1 + adj)
                         n = min(delta, (cash / (px * (1 + fee))).to_integral_value(rounding="ROUND_FLOOR"))
                         if n <= 0:
-                            events.append({"date": t, "symbol": s, "event": "buy_unaffordable"})
+                            events.append({"date": t, "symbol": s, "event": "buy_unaffordable",
+                                           "reason": "insufficient_cash", "requested_shares": delta,
+                                           "filled_shares": Decimal(0)})
                             continue
                         notional = n * px
                         f = notional * fee
@@ -191,8 +196,10 @@ def _run(bars, strategy, cash, costs, start, end):
                         shares[s] += n
                     else:
                         continue
+                    requested = abs(delta)
                     fills.append({"date": t, "symbol": s, "side": side, "shares": n, "ref_open": opens[s],
-                                  "price": px, "fee": f, "cash_after": cash, "decided": dd})
+                                  "price": px, "fee": f, "cash_after": cash, "decided": dd,
+                                  "requested_shares": requested, "filled_shares": n, "partial": n < requested})
             pending = None
         # 3. mark at close, then decide for next day
         for s in symbols:
@@ -200,11 +207,15 @@ def _run(bars, strategy, cash, costs, start, end):
                 last_close[s] = bars[s][t].close
         eq = cash + sum(shares[s] * last_close.get(s, 0) for s in symbols)
         equity.append((t, eq))
+        snapshots.append(_snapshot(t, cash, shares, last_close, bars, symbols, eq))
         history = {s: split_adjusted_closes(bars, s, t) for s in symbols if any(d <= t for d in bars[s])}
         raw = strategy(t, history)
+        final = t == dates[-1]
         if raw is None:  # hold: no order, existing positions untouched
-            decisions.append({"date": t, "weights": None})
-            if t == dates[-1]:
+            decisions.append({"date": t, "weights": None,
+                              "status": "final_decision_not_filled" if final else "hold",
+                              "filled": False if final else None})
+            if final:
                 events.append({"date": t, "event": "final_decision_not_filled"})
             continue
         weights = {s: D(w) for s, w in raw.items()}
@@ -214,15 +225,30 @@ def _run(bars, strategy, cash, costs, start, end):
             raise ValueError("weights must be non-negative and sum to <= 1 (long-only, no leverage)")
         if any(s not in bars for s in weights):
             raise ValueError("unknown symbol in weights")
-        decisions.append({"date": t, "weights": {s: w for s, w in sorted(weights.items())}})
-        if t == dates[-1]:
+        decisions.append({"date": t, "weights": {s: w for s, w in sorted(weights.items())},
+                          "status": "final_decision_not_filled" if final else "order_pending",
+                          "filled": False if final else None})  # None: fills (if any) are in `fills`
+        if final:
             events.append({"date": t, "event": "final_decision_not_filled"})
         else:
             pending = (t, weights)
 
-    return {"initial_cash": initial, "cash": cash, "shares": shares, "equity": equity,
-            "decisions": decisions, "fills": fills, "events": events,
-            "log_sha256": log_hash([decisions, fills, events, equity])}
+    return {"schema_version": SIM_SCHEMA_VERSION,
+            "costs": {"fee_bps": D(costs.fee_bps), "spread_bps": D(costs.spread_bps),
+                      "slippage_bps": D(costs.slippage_bps)},
+            "initial_cash": initial, "cash": cash, "shares": shares, "equity": equity,
+            "decisions": decisions, "fills": fills, "events": events, "snapshots": snapshots,
+            "log_sha256": log_hash([decisions, fills, events, equity, snapshots])}
+
+
+def _snapshot(t, cash, shares, last_close, bars, symbols, eq):
+    """Realised holdings at the close of t. Separate from strategy targets (decisions)."""
+    mv = {s: shares[s] * last_close.get(s, 0) for s in symbols}
+    return {"date": t, "cash": cash, "shares": {s: shares[s] for s in symbols},
+            "close_used": {s: last_close.get(s) for s in symbols}, "market_value": mv, "equity": eq,
+            "weights": {s: (mv[s] / eq if eq else None) for s in symbols},
+            "cash_weight": cash / eq if eq else None,
+            "stale_close": [s for s in symbols if shares[s] > 0 and t not in bars[s]]}
 
 
 def equal_weight_hold(symbols):
