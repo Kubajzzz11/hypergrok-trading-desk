@@ -452,5 +452,22 @@ class FailClosedEngineResults(unittest.TestCase):
         self.assertFalse(sch.check_value(("hex40",), "b" * 40 + "\n"))
 
 
+
+class CompleteReasonCodesClassifier(unittest.TestCase):
+    """COMPLETE reports list exactly the applied downgrade codes (production) or none (synthetic)."""
+
+    def test_complete_reason_codes(self):
+        out = cls(facts())
+        self.assertEqual(out["data_status"], "S4_COMPLETE")
+        self.assertEqual(out["reason_codes"], out["downgrades"])
+        self.assertIn(out["reason_codes"][0], ("anchor_absent", "anchor_pending"))
+        self.assertTrue(set(out["reason_codes"]) <= set(sch.CODE_SCOPES["DOWNGRADE"]))
+        self.assertEqual(cls(facts(anchor={"verification_result": "pending"}))["reason_codes"],
+                         ["anchor_pending", "anchor_verifier_unavailable"])
+        # insufficient status lists only insufficiency codes
+        out = cls(facts(bars_incomplete=True))
+        self.assertEqual((out["data_status"], out["reason_codes"]), ("S4_INSUFFICIENT_DATA", ["bars_incomplete"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -648,6 +648,10 @@ def classify(facts, registry=R0_REGISTRY):
     if inv:
         return {"data_status": S4_INVALID, "reason_codes": inv, "evidence_class": None, "layer2_status": None}
     out.update(evidence_class=cls, layer2_status=l2, layer2_unavailable_code=code)
+    if status == S4_COMPLETE:
+        # Rev 9 C.4: a COMPLETE report lists exactly the downgrade codes that applied (never an empty list in the
+        # production channel while anchors are disabled: anchor_absent or anchor_pending always applies)
+        out["reason_codes"] = list(out["downgrades"])
     return out
 
 
