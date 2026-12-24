@@ -169,3 +169,24 @@ reachable. P-2 (source hashing scheme) and D41 remain open.
   verifier verifier_not_in_registry (all downgrades).
 - D39: higher evidence needs an actual registered verifier invoked in the same job; a supplied record is display only
   (replay_not_run).
+
+## S4-3b: hash-contract verification (desk read, no code change)
+
+Verified by reading source and tests only. Nothing was imported or executed; no replay, no engine, no run store call.
+
+- Recipe in `scripts/backtest/runstore.py:211-216`: `_canonical_bytes(v) = json.dumps(v, sort_keys=True,
+  separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")`; `_sha256_bytes = hashlib.sha256(..).hexdigest()`.
+  `scripts/stage4_replay.py:18-24` `canonical_bytes` and `sha256_hex` are identical.
+- Body hash and run id: encode path `runstore.py:655-658` (`digest = sha256(canonical(body))`,
+  `run_id = "run-" + digest[:32]`, envelope `{format_version, run_id, body_sha256, body}`); decode path
+  `runstore.py:683-695` re-checks the same three facts and byte-for-byte canonical form. `RUN_ID_PATTERN` is
+  `^run-[0-9a-f]{32}$` (`runstore.py:59`). `stage4_schema.run_id_from_body_sha256` and `stored_envelope_ok` agree.
+- Test evidence (read, not run): `scripts/test_backtest_runstore.py:161-162` (recomputes both with the runstore helpers
+  and the same formulas) and `:166-177` (serialization is canonical, `run_id == "run-" + body_sha256[:32]`).
+- Result: no discrepancy; no Stage 4 code changed.
+- Limitations: (1) no committed stored-record artifact exists in the repo (`scripts/golden/pout_r1.json` holds no
+  `body_sha256`), so fixture evidence is source and in-process tests only, which I did not run. (2) `stored_envelope_ok`
+  checks hash and derivation only, not `format_version`, the strict body schema, float rejection, the size limit or
+  byte-for-byte envelope canonicality that `decode_record` enforces; a True result is not a full decode. (3) Stage 4
+  `canonical_bytes` accepts floats where the run store refuses them; harmless for hashing but not a validity check.
+- Unchanged: `R0_REGISTRY` empty, P-2 verifier source hashing open, D41 open. S4-3c not begun.
