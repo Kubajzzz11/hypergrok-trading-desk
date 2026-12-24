@@ -1,0 +1,207 @@
+"""Deterministic long-only daily paper simulator.
+
+Rules (see research/DECISIONS.md):
+- Decision at close of day t uses only bars dated <= t.
+- Orders fill at the open of the next day with bar data (t+1).
+- Whole shares, long-only, no leverage, cash never negative.
+- Costs: fee_bps on notional, plus adverse (spread_bps/2 + slippage_bps) on price.
+- Corporate actions take effect at the start of their date, before fills:
+  split first, then dividend (dividend is per post-split share).
+- Missing bar on the fill day: that order is skipped and logged.
+All arithmetic is exact Decimal. Synthetic data only.
+"""
+import hashlib
+import json
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
+
+BPS = Decimal(10000)
+
+
+def D(x):
+    return x if isinstance(x, Decimal) else Decimal(str(x))
+
+
+@dataclass(frozen=True)
+class Bar:
+    open: Decimal
+    close: Decimal
+    dividend: Decimal = Decimal(0)  # cash per share, effective on this date (ex-date)
+    split: Decimal = Decimal(1)     # new shares per old share, effective on this date
+
+
+@dataclass(frozen=True)
+class Costs:
+    fee_bps: Decimal = Decimal(0)
+    spread_bps: Decimal = Decimal(0)   # full spread; half is paid each side
+    slippage_bps: Decimal = Decimal(0)
+
+    def __post_init__(self):
+        for v in (self.fee_bps, self.spread_bps, self.slippage_bps):
+            if D(v) < 0:
+                raise ValueError("costs must be non-negative")
+
+    def price_adj(self):
+        return (D(self.spread_bps) / 2 + D(self.slippage_bps)) / BPS
+
+
+def make_bars(rows):
+    """rows: {symbol: {date: (open, close[, dividend[, split]])}} -> Bar dict."""
+    out = {}
+    for sym, series in rows.items():
+        out[sym] = {}
+        for date, r in series.items():
+            r = [D(v) for v in r]
+            if r[0] <= 0 or r[1] <= 0:
+                raise ValueError(f"non-positive price {sym} {date}")
+            out[sym][date] = Bar(*r)
+    return out
+
+
+def split_adjusted_closes(bars, symbol, upto):
+    """Closes up to and including `upto`, divided by later-known split factors."""
+    dates = sorted(d for d in bars[symbol] if d <= upto)
+    series, factor = [], Decimal(1)
+    for d in reversed(dates):
+        series.append((d, bars[symbol][d].close / factor))
+        factor *= bars[symbol][d].split
+    return list(reversed(series))
+
+
+def chronological_split(dates, fractions=(Decimal("0.5"), Decimal("0.25"), Decimal("0.25"))):
+    """Contiguous train/validation/holdout date lists, in order, no shuffling."""
+    dates = sorted(dates)
+    if sum(D(f) for f in fractions) != 1:
+        raise ValueError("fractions must sum to 1")
+    n, out, start = len(dates), [], 0
+    for i, f in enumerate(fractions):
+        end = n if i == len(fractions) - 1 else start + int(D(f) * n)
+        out.append(dates[start:end])
+        start = end
+    return out
+
+
+def log_hash(obj):
+    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def run(bars, strategy, initial_cash, costs, start=None, end=None):
+    """Run the simulation. strategy(date, history) -> {symbol: weight}.
+
+    history is {symbol: [(date, split_adjusted_close), ...]} with dates <= decision date.
+    """
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return _run(bars, strategy, D(initial_cash), costs, start, end)
+
+
+def _run(bars, strategy, cash, costs, start, end):
+    if cash <= 0:
+        raise ValueError("initial_cash must be positive")
+    dates = sorted({d for s in bars.values() for d in s})
+    dates = [d for d in dates if (start is None or d >= start) and (end is None or d <= end)]
+    symbols = sorted(bars)
+    adj = costs.price_adj()
+    fee = D(costs.fee_bps) / BPS
+    shares = {s: Decimal(0) for s in symbols}
+    last_close = {}
+    pending = None  # (decision_date, weights)
+    decisions, fills, events, equity = [], [], [], []
+    initial = cash
+
+    for t in dates:
+        # 1. corporate actions at start of day (split, then dividend)
+        for s in symbols:
+            b = bars[s].get(t)
+            if b is None or shares[s] == 0:
+                continue
+            if b.split != 1:
+                shares[s] *= b.split
+                events.append({"date": t, "symbol": s, "event": "split", "ratio": b.split, "shares_after": shares[s]})
+            if b.dividend:
+                amt = shares[s] * b.dividend
+                cash += amt
+                events.append({"date": t, "symbol": s, "event": "dividend", "amount": amt, "cash_after": cash})
+        # 2. fill pending orders at today's open
+        if pending is not None:
+            dd, weights = pending
+            opens = {s: bars[s][t].open for s in symbols if t in bars[s]}
+            for s in sorted(set(weights) | {x for x in symbols if shares[x] > 0}):
+                if s not in opens and (weights.get(s, 0) > 0 or shares[s] > 0):
+                    events.append({"date": t, "symbol": s, "event": "skipped_missing_bar"})
+            eq_open = cash + sum(shares[s] * (opens.get(s) or last_close.get(s, 0)) for s in symbols)
+            target = {}
+            for s in symbols:
+                if s in opens:
+                    target[s] = int(weights.get(s, Decimal(0)) * eq_open / opens[s])  # floor (non-negative)
+            for side in ("sell", "buy"):  # sells first so proceeds fund buys
+                for s in sorted(target):
+                    delta = Decimal(target[s]) - shares[s]
+                    if side == "sell" and delta < 0:
+                        n = -delta
+                        px = opens[s] * (1 - adj)
+                        notional = n * px
+                        f = notional * fee
+                        cash += notional - f
+                        shares[s] -= n
+                    elif side == "buy" and delta > 0:
+                        px = opens[s] * (1 + adj)
+                        n = min(delta, (cash / (px * (1 + fee))).to_integral_value(rounding="ROUND_FLOOR"))
+                        if n <= 0:
+                            events.append({"date": t, "symbol": s, "event": "buy_unaffordable"})
+                            continue
+                        notional = n * px
+                        f = notional * fee
+                        cash -= notional + f
+                        shares[s] += n
+                    else:
+                        continue
+                    fills.append({"date": t, "symbol": s, "side": side, "shares": n, "ref_open": opens[s],
+                                  "price": px, "fee": f, "cash_after": cash, "decided": dd})
+            pending = None
+        # 3. mark at close, then decide for next day
+        for s in symbols:
+            if t in bars[s]:
+                last_close[s] = bars[s][t].close
+        eq = cash + sum(shares[s] * last_close.get(s, 0) for s in symbols)
+        equity.append((t, eq))
+        history = {s: split_adjusted_closes(bars, s, t) for s in symbols if any(d <= t for d in bars[s])}
+        weights = {s: D(w) for s, w in strategy(t, history).items()}
+        if any(w < 0 for w in weights.values()) or sum(weights.values()) > 1:
+            raise ValueError("weights must be non-negative and sum to <= 1 (long-only, no leverage)")
+        if any(s not in bars for s in weights):
+            raise ValueError("unknown symbol in weights")
+        decisions.append({"date": t, "weights": {s: w for s, w in sorted(weights.items())}})
+        if t == dates[-1]:
+            events.append({"date": t, "event": "final_decision_not_filled"})
+        else:
+            pending = (t, weights)
+
+    return {"initial_cash": initial, "cash": cash, "shares": shares, "equity": equity,
+            "decisions": decisions, "fills": fills, "events": events,
+            "log_sha256": log_hash([decisions, fills, events, equity])}
+
+
+def equal_weight_hold(symbols):
+    """Baseline: equal weight in `symbols`, set once on the first decision, never rebalanced."""
+    state = {}
+
+    def strat(date, history):
+        if "w" not in state:
+            state["w"] = {s: Decimal(1) / len(symbols) for s in symbols}
+            return state["w"]
+        return state["w"]
+    return strat
+
+
+def sma_trend(fast, slow, symbols):
+    """Long-only trend rule: equal 1/N weight per symbol with fast SMA > slow SMA (split-adjusted closes)."""
+    def strat(date, history):
+        w = {}
+        for s in symbols:
+            c = [p for _, p in history.get(s, [])]
+            if len(c) >= slow and sum(c[-fast:]) / fast > sum(c[-slow:]) / slow:
+                w[s] = Decimal(1) / len(symbols)
+        return w
+    return strat
