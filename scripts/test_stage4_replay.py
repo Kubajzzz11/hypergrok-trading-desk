@@ -158,9 +158,9 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(m(report_identity_agrees=False), ("invalid", "provenance_contradiction"))
         self.assertEqual(m(archive_l1_ok=False), ("invalid", "archive_L1_failed"))
         self.assertEqual(m(verifier_invoked=False), ("downgrade", "replay_not_run"))
-        self.assertEqual(m(errored=True), ("downgrade", "replay_error"))
-        self.assertEqual(m(runtime_same=False), ("downgrade", "replay_not_comparable"))
-        self.assertEqual(m(bytes_equal=False), ("invalid", "replay_mismatch"))
+        self.assertEqual(m(errored=True, verifier_registered=True), ("downgrade", "replay_error"))
+        self.assertEqual(m(runtime_same=False, verifier_registered=True), ("downgrade", "replay_not_comparable"))
+        self.assertEqual(m(bytes_equal=False, verifier_registered=True), ("invalid", "replay_mismatch"))
         self.assertEqual(m(bytes_equal=True, verifier_registered=False), ("downgrade", "verifier_not_in_registry"))
         self.assertEqual(m(bytes_equal=True, verifier_registered=True), ("none", None))
 
@@ -169,7 +169,16 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(m(stored_ok=False, report_identity_agrees=False)[1], "local_durable_failed")
         self.assertEqual(m(report_identity_agrees=False, archive_l1_ok=False)[1], "provenance_contradiction")
         self.assertEqual(m(archive_l1_ok=False, verifier_invoked=False)[1], "archive_L1_failed")
-        self.assertEqual(m(runtime_same=False, bytes_equal=False)[1], "replay_not_comparable")
+        self.assertEqual(m(runtime_same=False, bytes_equal=False, verifier_registered=True)[1],
+                         "replay_not_comparable")
+        # registry gate precedes runtime/bytes outcomes; after replay_not_run
+        nr = ("downgrade", "verifier_not_in_registry")
+        self.assertEqual(m(verifier_registered=False, bytes_equal=False), nr)
+        self.assertEqual(m(verifier_registered=False, runtime_same=False), nr)
+        self.assertEqual(m(verifier_registered=False, errored=True), nr)
+        self.assertEqual(m(verifier_registered=False, bytes_equal=True), nr)
+        self.assertEqual(m(verifier_invoked=False, verifier_registered=False)[1], "replay_not_run")
+        self.assertEqual(m(archive_l1_ok=False, verifier_registered=False)[1], "archive_L1_failed")
 
     def test_codes_exist_in_closed_inventory(self):
         allcodes = set(sch.all_codes())

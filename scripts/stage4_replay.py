@@ -88,8 +88,10 @@ def compare_envelopes(stored, replayed):
 
 def stored_envelope_ok(envelope):
     """Stored decode/hash/derivation check: body_sha256 equals SHA-256 of the canonical body and run_id is derived
-    from it. A failure maps to local_durable_failed. The exact runstore hashing recipe is not asserted here; the
-    caller declares the recipe by supplying the body bytes' canonical form, and S4-3b must audit it."""
+    from it. A failure maps to local_durable_failed. The canonical recipe is hardcoded by canonical_bytes and is not
+    caller-declared: json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    encoded as ASCII, then SHA-256 hex. It has NOT been checked against runstore here; S4-3b must independently
+    verify that recipe against runstore before any result relies on it."""
     try:
         if set(envelope) != set(FORMAT_KEYS):
             return False
@@ -102,7 +104,8 @@ def stored_envelope_ok(envelope):
 def map_outcome(*, stored_ok=True, report_identity_agrees=True, archive_l1_ok=True, verifier_invoked=True,
                 verifier_registered=False, errored=False, runtime_same=True, bytes_equal=False):
     """Map one replay attempt to (kind, code). kind is 'invalid', 'downgrade' or 'none'. No new codes.
-    Order: stored failure, identity disagreement, archive failure, then replay states."""
+    Order: stored failure, identity disagreement, archive failure, replay_not_run, registry gate, then runtime/bytes
+    outcomes. An unregistered verifier never yields replay_mismatch, replay_error, replay_not_comparable or equality."""
     if not stored_ok:
         return "invalid", "local_durable_failed"
     if not report_identity_agrees:
@@ -111,12 +114,12 @@ def map_outcome(*, stored_ok=True, report_identity_agrees=True, archive_l1_ok=Tr
         return "invalid", "archive_L1_failed"
     if not verifier_invoked:
         return "downgrade", "replay_not_run"
+    if not verifier_registered:
+        return "downgrade", "verifier_not_in_registry"
     if errored:
         return "downgrade", "replay_error"
     if not runtime_same:
         return "downgrade", "replay_not_comparable"
     if not bytes_equal:
         return "invalid", "replay_mismatch"
-    if not verifier_registered:
-        return "downgrade", "verifier_not_in_registry"
     return "none", None
