@@ -71,6 +71,29 @@ def classify(f):
     return "eligible"
 
 
+def data_quality(calendar, dates, date, p=PARAMS):
+    """Why a symbol's history cannot be used on a rebalance, or None if it is complete. Returns (reason, missing).
+
+    `calendar` is the sorted union of session dates (<= decision date) over the universe; `dates` is the symbol's
+    own set of bar dates. The lookback window is the last lookback+1 calendar sessions, and a symbol needs a bar on
+    every one of them (and on the decision date). Priority: insufficient_history (calendar itself too short),
+    stale_last_bar, gapped_history (a missing session after the symbol's first bar), insufficient_history
+    (sessions missing only before its first bar: a short or new listing).
+    Limit: a session missing for EVERY symbol is not in the union, so it cannot be detected here.
+    """
+    need = p["lookback_sessions"] + 1
+    if len(calendar) < need:
+        return "insufficient_history", None
+    if date not in dates:
+        return "stale_last_bar", None
+    missing = [d for d in calendar[-need:] if d not in dates]
+    if not missing:
+        return None, 0
+    first = min(dates)
+    gaps = [d for d in missing if d > first]
+    return ("gapped_history", len(gaps)) if gaps else ("insufficient_history", None)
+
+
 def size_weights(vols, p=PARAMS):
     """Inverse-volatility weights for the selected symbols {symbol: vol}, capped, remainder is cash.
 
@@ -120,8 +143,20 @@ class MomentumTrendV1:
                 "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": False, "symbol": None,
                 "action": "HOLD", "reason": "non_rebalance_day"})
             return None
-        feats = {s: features([c for _, c in hist[s]]) if s in hist else None for s in self.symbols}
-        reasons = {s: (classify(f) if f else "no_history") for s, f in feats.items()}
+        calendar = sorted({d for series in hist.values() for d, _ in series})
+        need = PARAMS["lookback_sessions"] + 1
+        feats, reasons, missing = {}, {}, {}
+        for s in self.symbols:
+            if s not in hist:
+                feats[s], reasons[s], missing[s] = None, "no_history", None
+                continue
+            by_date = dict(hist[s])
+            reason, missing[s] = data_quality(calendar, by_date, date)
+            if reason is None:  # complete window: features see exactly the last `need` union sessions
+                feats[s] = features([by_date[d] for d in calendar[-need:]])
+                reasons[s] = classify(feats[s])
+            else:
+                feats[s], reasons[s] = None, reason
         eligible = sorted((s for s in self.symbols if reasons[s] == "eligible"),
                           key=lambda s: (-feats[s]["momentum"], s))
         rank = {s: i + 1 for i, s in enumerate(eligible)}
@@ -142,6 +177,7 @@ class MomentumTrendV1:
                 "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": True, "symbol": s,
                 "momentum": f and f["momentum"], "close": f and f["close"], "sma": f and f["sma"],
                 "trend_ok": f and f["trend_ok"], "vol": f and f["vol"], "reason": reasons[s],
+                "last_bar_date": hist[s][-1][0] if s in hist and hist[s] else None, "missing_sessions": missing[s],
                 "rank": rank.get(s), "selected": s in weights, "prev_weight": prev, "target_weight": w,
                 "action": action, "exposure": exposure, "cash_weight": 1 - exposure})
         self._prev = {s: weights.get(s, Decimal(0)) for s in self.symbols}
