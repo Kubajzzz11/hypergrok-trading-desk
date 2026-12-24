@@ -145,4 +145,4 @@ Only `no_losing_trades` and `no_open_position` may appear inside `unavailable(..
 | B7 | Retention limit, fee tiers, funding basis, rate limits, PR #31 | Open. The repository records the retention limit and the oracle dependency, and marks fees unverified. Nothing is verified externally |
 | B8 | `decision_index`, `ln`, strategy hash | The index type and the engine hash path are supported by source. Python `Decimal.ln` rounding is unverified and the engine has no `ln` call. The preregistered strategy hash must reuse the engine routine. Both are S4-4 and S4-1 obligations |
 
-Gates: G0 closed. P1 (this record) awaits G1. S4-1 starts only after G1 and a separate go-ahead, and ends at G2.
+Gates: G0, P1 and G1 are complete. S4-1 is implemented and remains under G2 review; G2 is not accepted. Later phases (S4-2+) are not authorized.

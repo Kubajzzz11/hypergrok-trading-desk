@@ -75,7 +75,7 @@ def scope_of(code):
 
 
 def unavailable_marker_ok(text, allowed):
-    m = UNAVAILABLE_FIELD_RE.match(text)
+    m = UNAVAILABLE_FIELD_RE.fullmatch(text)
     return bool(m) and m.group(1) in allowed
 
 
@@ -121,7 +121,7 @@ def normalise_path(path):
     for m in _INDEX_RE.finditer(path):
         head = path[:m.start()].rsplit(".", 1)[-1]
         rx = _ID_RES.get(head)
-        if rx is None or not rx.match(m.group(1)):
+        if rx is None or not rx.fullmatch(m.group(1)):
             return None, "schema_violation"
     return _INDEX_RE.sub(repl, out), None
 
@@ -149,11 +149,11 @@ def check_value(spec, value):
     if kind == "const":
         return value == spec[1] and type(value) is type(spec[1])
     if kind == "hex64":
-        return isinstance(value, str) and bool(HEX64_RE.match(value))
+        return isinstance(value, str) and bool(HEX64_RE.fullmatch(value))
     if kind == "hex40":
-        return isinstance(value, str) and bool(HEX40_RE.match(value))
+        return isinstance(value, str) and bool(HEX40_RE.fullmatch(value))
     if kind == "re":
-        return isinstance(value, str) and bool(spec[1].match(value))
+        return isinstance(value, str) and bool(spec[1].fullmatch(value))
     if kind == "int":
         return type(value) is int
     if kind == "bool":
@@ -161,7 +161,7 @@ def check_value(spec, value):
     if kind == "str":
         return isinstance(value, str) and bool(value) and value.isascii()
     if kind == "decimal":
-        return isinstance(value, str) and bool(PLAIN_DECIMAL_RE.match(value)) and not re.match(r"^-0(\.0+)?$", value)
+        return isinstance(value, str) and bool(PLAIN_DECIMAL_RE.fullmatch(value)) and not re.fullmatch(r"^-0(\.0+)?$", value)
     if kind == "decimal_or_marker":
         return check_value(FRAC, value) or (isinstance(value, str) and unavailable_marker_ok(value, spec[1]))
     return False
@@ -281,7 +281,7 @@ COST_CASE_SPEC = {
     "funding_cash_flow": (_const("not_modelled"), False),
     "claim_scope": (_const("assumption_conditional_arithmetic"), False)}
 def _bps_ok(v):
-    return isinstance(v, str) and bool(re.match(r"^[0-9]+(\.[0-9]+)?$", v))
+    return isinstance(v, str) and bool(re.fullmatch(r"^[0-9]+(\.[0-9]+)?$", v))
 
 
 def _dec(v):
@@ -370,7 +370,7 @@ def validate_prereg(p):
     # slices partition the span exactly
     sl = p["slices"]
     ok = isinstance(sl, list) and sl and all(isinstance(s, dict) and set(s) == {"slice_id", "start_ms", "end_ms"}
-                                             and SLICE_ID_RE.match(str(s.get("slice_id", ""))) and
+                                             and SLICE_ID_RE.fullmatch(str(s.get("slice_id", ""))) and
                                              type(s["start_ms"]) is int and type(s["end_ms"]) is int for s in sl)
     if ok:
         ok = (sl[0]["start_ms"] == p["span_start_ms"] and sl[-1]["end_ms"] == p["span_end_ms"]
@@ -381,7 +381,7 @@ def validate_prereg(p):
         codes.append("schema_violation")
     # candidates
     cand = p["candidates"]
-    if not (_list_of(cand, str) and cand and all(HEX64_RE.match(c) for c in cand) and p["strategy_sha256"] in cand):
+    if not (_list_of(cand, str) and cand and all(HEX64_RE.fullmatch(c) for c in cand) and p["strategy_sha256"] in cand):
         codes.append("schema_violation")
     # spent intervals must carry the Stage 3 window
     sp = p["spent_intervals"]
@@ -436,7 +436,7 @@ def validate_validator_context(c):
         codes.append("schema_violation")
     else:
         h = c["known_real_bundle_sha256"]
-        if not (_list_of(h, str) and all(HEX64_RE.match(x) for x in h) and len(set(h)) == len(h)):
+        if not (_list_of(h, str) and all(HEX64_RE.fullmatch(x) for x in h) and len(set(h)) == len(h)):
             codes.append("schema_violation")
     return _dedupe(codes)
 
@@ -558,13 +558,31 @@ def classify(facts, registry=R0_REGISTRY):
         scenario = r.get("role") == "scenario"
         if r.get("r4_present") or r.get("identity_hash_none"):
             insuff.append("engine_identity_unrecorded")
-        if verdict == "REJECTED" or (verdict == "NO RESULT / INSUFFICIENT DATA" and kind == "DIAG"):
+        r4, idnone = bool(r.get("r4_present")), bool(r.get("identity_hash_none"))
+        if r4 != idnone:
+            add("schema_violation")                      # Rev 12 A2-d: engine hash None iff R4 present
+        if verdict not in ENGINE_VERDICTS:
+            add("schema_violation")
+        elif verdict == "REJECTED":
             insuff.append("engine_no_exploratory_result")          # D43
-        elif kind == "R1" or (verdict == "EXPLORATORY" and r.get("completed_trades", 0) < MIN_COMPLETED_TRADES):
-            if scenario:
-                row_codes[i] = "volume_floor_scenario"
-            else:
-                insuff.append("volume_floor_reference")
+        elif verdict == "NO RESULT / INSUFFICIENT DATA":
+            if kind == "DIAG":
+                insuff.append("engine_no_exploratory_result")      # D43
+            elif kind == "R1":
+                if scenario:
+                    row_codes[i] = "volume_floor_scenario"
+                else:
+                    insuff.append("volume_floor_reference")
+            elif not (kind == "R2" and r4):                        # R2 + R4 is the only other valid NO RESULT shape
+                add("schema_violation")
+        else:                                                      # EXPLORATORY
+            if r4 or kind not in (None, "R2"):
+                add("schema_violation")
+            if r.get("completed_trades", 0) < MIN_COMPLETED_TRADES:
+                if scenario:
+                    row_codes[i] = "volume_floor_scenario"
+                else:
+                    insuff.append("volume_floor_reference")
     insuff = _dedupe(insuff)
 
     if inv:

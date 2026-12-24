@@ -407,5 +407,29 @@ class EngineBlock(unittest.TestCase):
         self.assertEqual(lint.lint_report(report(*full)), [])
 
 
+class IdentityAndReasonCodes(unittest.TestCase):
+    """Synthetic regression tests for engine identity (A2-d), reason_codes conditionals and full-string matching."""
+
+    def test_engine_hash_none_iff_r4(self):
+        nr = "NO RESULT / INSUFFICIENT DATA"
+        self.assertEqual(lint.lint_report(report(*engine_block(nr, [R2, R4], engine_hash="None"))), [])
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(nr, [R2, R4], engine_hash=H))))
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block(nr, [R1], engine_hash="None"))))
+        self.assertIn("schema_violation", lint.lint_report(report(*engine_block("EXPLORATORY", [R2], engine_hash="None"))))
+
+    def test_insufficient_data_requires_reason_codes(self):
+        base = [x for x in SYN_HDR if "data_status" not in x] + ["FIELD report.data_status=S4_INSUFFICIENT_DATA",
+                                                                  "NOTICE " + lint.NOTICES["N12"]]
+        self.assertIn("schema_violation", lint.lint_report(report(*base, hdr=False)))
+        ok = lint.lint_report(report(*base, "FIELD report.reason_codes=bars_incomplete", hdr=False))
+        self.assertEqual(ok, [])
+
+    def test_trailing_newline_is_not_accepted_by_line_patterns(self):
+        for rx in (lint.R1_RE, lint.R4_RE, lint.VERDICT_RE, lint.CONFIG_HASH_RE):
+            self.assertIsNone(rx.fullmatch("Verdict: EXPLORATORY\n"))
+        self.assertIsNone(lint.CONFIG_HASH_RE.fullmatch("Config sha256: " + H + "\n"))
+        self.assertIsNotNone(lint.CONFIG_HASH_RE.fullmatch("Config sha256: " + H))
+
+
 if __name__ == "__main__":
     unittest.main()

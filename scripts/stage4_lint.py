@@ -195,6 +195,7 @@ def lint_report(text, footer=REPORT_FOOTER):
     reasons = []          # (kind, line) in order
     counters = {}
     cfg_hash_none = None
+    engine_hash_none = None
     strat = None
     kinds_seen = []
     notices_seen = set()
@@ -246,9 +247,11 @@ def lint_report(text, footer=REPORT_FOOTER):
             elif kind in ("R1", "R2", "R3", "R4"):
                 reasons.append((kind, rest))
             elif kind == "Strategy":
-                strat = STRATEGY_RE.match(rest)
+                strat = STRATEGY_RE.fullmatch(rest)
+            elif kind == "ENGINE_ID":
+                engine_hash_none = ENGINE_ID_RE.fullmatch(rest).group(2) == "None"
             elif kind == "CONFIG_HASH":
-                cfg_hash_none = CONFIG_HASH_RE.match(rest).group(1) == "None"
+                cfg_hash_none = CONFIG_HASH_RE.fullmatch(rest).group(1) == "None"
             elif kind == "CONFIG_LINE":
                 if cfg_hash_none is not False:
                     add("schema_violation")        # with Config sha256 None these must be ENGINE_DIAG
@@ -256,6 +259,9 @@ def lint_report(text, footer=REPORT_FOOTER):
         name, h = strat.group(1), strat.group(2)
         if h == "None" and name != "None":
             add("schema_violation")
+    # engine identity (Rev 12 A2-d): the engine source hash is None if and only if R4 is present
+    if engine_hash_none is not None and engine_hash_none != any(k == "R4" for k, _ in reasons):
+        add("schema_violation")
     # required structure: once engine output is present, the renderer's always-printed lines are mandatory
     has_engine = any(k not in ("LIMITATION", None) for k in kinds_seen) or any(c == "ENGINE_DIAG" for c, _ in parsed)
     if has_engine:
@@ -312,6 +318,8 @@ def lint_report(text, footer=REPORT_FOOTER):
             add("schema_violation")
     # report.reason_codes: comma-separated codes from the closed inventory (one code is a valid list); an INVALID
     # report lists non-contingent INVALID-scope codes, any other report lists INSUFFICIENT/ROW_LEVEL/DOWNGRADE codes
+    if fields.get("report.data_status") == "S4_INSUFFICIENT_DATA" and not fields.get("report.reason_codes"):
+        add("schema_violation")        # Rev 9 C.4: reason_codes is non-empty whenever data_status is not S4_COMPLETE
     if "report.reason_codes" in fields:
         listed = fields["report.reason_codes"].split(",")
         if minimal_invalid:
@@ -354,35 +362,35 @@ def _field_value_ok(key, val):
 
 
 def _engine_line(rest, counters):
-    if VERDICT_RE.match(rest):
+    if VERDICT_RE.fullmatch(rest):
         return "Verdict:"
-    if R1_RE.match(rest):
+    if R1_RE.fullmatch(rest):
         return "R1"
-    if R2_RE.match(rest):
+    if R2_RE.fullmatch(rest):
         return "R2"
-    if any(r.match(rest) for r in R3_RES):
+    if any(r.fullmatch(rest) for r in R3_RES):
         return "R3"
-    if R4_RE.match(rest):
+    if R4_RE.fullmatch(rest):
         return "R4"
-    m = STRATEGY_RE.match(rest)
+    m = STRATEGY_RE.fullmatch(rest)
     if m:
         return "Strategy"
-    if DATASET_RE.match(rest):
+    if DATASET_RE.fullmatch(rest):
         return "DATASET"
-    if ENGINE_ID_RE.match(rest):
+    if ENGINE_ID_RE.fullmatch(rest):
         return "ENGINE_ID"
-    if CONFIG_HASH_RE.match(rest):
+    if CONFIG_HASH_RE.fullmatch(rest):
         return "CONFIG_HASH"
-    if CONFIG_LINE_RE.match(rest):
+    if CONFIG_LINE_RE.fullmatch(rest):
         return "CONFIG_LINE"
-    m = COUNTER_RE.match(rest)
+    m = COUNTER_RE.fullmatch(rest)
     if m:
         counters[m.group(1)] = int(m.group(2))
         return "COUNTER"
     if rest.startswith(LIMIT_PREFIX) and rest[len(LIMIT_PREFIX):] in ACCEPTED_LIMITATIONS:
         return "LIMITATION"
     for k, rx in METRIC_LINE_RES.items():
-        if rx.match(rest):
+        if rx.fullmatch(rest):
             return "METRIC"
     return None          # includes any G-7 line, any other Reason: line, unknown keys
 

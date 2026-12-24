@@ -283,7 +283,8 @@ class StateMachine(unittest.TestCase):
         self.assertEqual(out["layer2_status"], "unavailable")
 
     def test_d43_rejected_plus_r4_lists_both(self):
-        out = cls(facts(runs=[run(engine_verdict="REJECTED", reason_kind="DIAG", r4_present=True)]))
+        out = cls(facts(runs=[run(engine_verdict="REJECTED", reason_kind="DIAG", r4_present=True,
+                                  identity_hash_none=True)]))
         self.assertEqual(out["reason_codes"], ["engine_identity_unrecorded", "engine_no_exploratory_result"])
         self.assertEqual(out["data_status"], "S4_INSUFFICIENT_DATA")
 
@@ -409,6 +410,46 @@ class StateMachine(unittest.TestCase):
         out = cls(facts(prereg_present=False))
         self.assertIsNone(out["evidence_class"])
         self.assertIsNone(out["layer2_status"])
+
+
+class FailClosedEngineResults(unittest.TestCase):
+    """Synthetic regression tests: no non-EXPLORATORY engine result may fall through to S4_COMPLETE."""
+
+    def test_no_result_with_unknown_or_missing_reason_kind_is_refused(self):
+        for kind in (None, "R3", "R4", "weird"):
+            out = cls(facts(runs=[run(engine_verdict=NR, reason_kind=kind, completed_trades=0)]))
+            self.assertEqual(out["data_status"], "S4_INVALID", kind)
+            self.assertEqual(out["reason_codes"], ["schema_violation"], kind)
+
+    def test_unknown_verdict_is_refused(self):
+        for v in (None, "PASS", "exploratory"):
+            out = cls(facts(runs=[run(engine_verdict=v)]))
+            self.assertEqual(out["reason_codes"], ["schema_violation"], v)
+
+    def test_known_no_result_shapes_still_map_deterministically(self):
+        out = cls(facts(runs=[run(engine_verdict=NR, reason_kind="DIAG", completed_trades=0)]))
+        self.assertEqual(out["reason_codes"], ["engine_no_exploratory_result"])
+        out = cls(facts(runs=[run(engine_verdict=NR, reason_kind="R2", r4_present=True, identity_hash_none=True)]))
+        self.assertEqual(out["data_status"], "S4_INSUFFICIENT_DATA")
+        self.assertEqual(out["reason_codes"], ["engine_identity_unrecorded"])
+
+    def test_exploratory_with_r4_or_odd_kind_is_refused(self):
+        out = cls(facts(runs=[run(r4_present=True, identity_hash_none=True)]))
+        self.assertIn("schema_violation", out["reason_codes"])
+        out = cls(facts(runs=[run(reason_kind="DIAG")]))
+        self.assertEqual(out["reason_codes"], ["schema_violation"])
+
+    def test_identity_hash_none_iff_r4(self):
+        self.assertEqual(cls(facts(runs=[run(r4_present=True, engine_verdict=NR, reason_kind="R2")]))["reason_codes"],
+                         ["schema_violation"])
+        self.assertEqual(cls(facts(runs=[run(identity_hash_none=True)]))["reason_codes"], ["schema_violation"])
+
+    def test_end_anchored_patterns_use_full_string_matching(self):
+        good = "a" * 64
+        self.assertTrue(sch.check_value(sch.HEX, good))
+        self.assertFalse(sch.check_value(sch.HEX, good + "\n"))
+        self.assertFalse(sch.check_value(sch.FRAC, "1.5\n"))
+        self.assertFalse(sch.check_value(("hex40",), "b" * 40 + "\n"))
 
 
 if __name__ == "__main__":
