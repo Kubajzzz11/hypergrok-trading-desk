@@ -201,6 +201,23 @@ class SimTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ps.run(bars, lambda d, h: {"A": D("NaN")}, 1000, FREE)
 
+    def test_bar_normalizes_to_decimal(self):
+        b = ps.Bar(100, "101.5", 1, 2)
+        for v in (b.open, b.close, b.dividend, b.split):
+            self.assertIsInstance(v, D)
+        self.assertEqual(b.close, D("101.5"))
+        self.assertEqual(ps.Bar(1, 1).dividend, D(0))
+
+    def test_empty_or_reversed_date_range_rejected(self):
+        bars = ps.make_bars({"A": {"d1": (100, 100), "d2": (100, 100)}})
+        with self.assertRaises(ValueError):
+            ps.run(bars, hold_all("A"), 1000, FREE, start="d2", end="d1")
+        with self.assertRaises(ValueError):
+            ps.run(bars, hold_all("A"), 1000, FREE, start="d9")
+        with self.assertRaises(ValueError):
+            ps.run({}, hold_all("A"), 1000, FREE)
+        ps.run(bars, hold_all("A"), 1000, FREE, start="d1", end="d2")
+
 
 if __name__ == "__main__":
     unittest.main()

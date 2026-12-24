@@ -44,6 +44,8 @@ class Bar:
             raise ValueError("dividend must be non-negative")
         if sp <= 0:
             raise ValueError("split ratio must be positive")
+        for name, v in zip(("open", "close", "dividend", "split"), vals):
+            object.__setattr__(self, name, v)  # normalize to Decimal
 
 
 @dataclass(frozen=True)
@@ -123,7 +125,11 @@ def _run(bars, strategy, cash, costs, start, end):
     if not cash.is_finite() or cash <= 0:
         raise ValueError("initial_cash must be finite and positive")
     dates = sorted({d for s in bars.values() for d in s})
+    if start is not None and end is not None and start > end:
+        raise ValueError("start must not be after end")
     dates = [d for d in dates if (start is None or d >= start) and (end is None or d <= end)]
+    if not dates:
+        raise ValueError("date range selects no bars")
     symbols = sorted(bars)
     adj = costs.price_adj()
     fee = D(costs.fee_bps) / BPS
