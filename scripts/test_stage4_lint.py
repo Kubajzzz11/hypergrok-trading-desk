@@ -639,6 +639,44 @@ class G2ReasonCodeRemediation(unittest.TestCase):
         self.assertEqual(L(report()), [])
         self.assertEqual(L(self.prod("bars_incomplete", status="S4_INSUFFICIENT_DATA")), [])
 
+    def test_g2_cross_field_run_consistency(self):
+        L = lint.lint_report
+        rc = "anchor_absent,replay_not_comparable"
+
+        def prod_with(run_lines):
+            return report(*PROD_HDR, self.chron, f"FIELD report.reason_codes={rc}", self.n10, N9, N11_LINE,
+                          "NOTICE " + lint.NOTICES["N8"], *run_lines, hdr=False)
+
+        base = ["FIELD run[ref].local_durable=ok", "FIELD run[ref].archive_L1=ok", "FIELD run[ref].replay=not_comparable"]
+
+        def ref(**over):
+            d = {**REF_FIELDS, **over}
+            return [f"FIELD run[ref].{k}={v}" for k, v in d.items()]
+
+        # cost_kind: reference run must be reference_zero_cost; others assumed_cost_scenario
+        self.assertIn("schema_violation", L(prod_with(base + ref(cost_kind="assumed_cost_scenario"))))
+        scb = [x.replace("run[ref]", "run[sc1]") for x in base]
+        sc = [f"FIELD run[sc1].{k}={v}" for k, v in SC_FIELDS.items()]
+        self.assertEqual(L(prod_with(base + ref() + scb + sc)), [])
+        bad = [x.replace("assumed_cost_scenario", "reference_zero_cost") for x in sc]
+        self.assertIn("schema_violation", L(prod_with(base + ref() + scb + bad)))
+        # label/threshold pairs on the reference run: 29 is refused in S4_COMPLETE, 30/99/100 accepted when matching
+        for n, lab, ok in (("29", "below_30", False), ("30", "exploratory_volume_30_to_99", True),
+                           ("99", "exploratory_volume_30_to_99", True), ("100", "volume_100_reached", True),
+                           ("30", "below_30", False), ("99", "volume_100_reached", False),
+                           ("100", "exploratory_volume_30_to_99", False), ("29", "exploratory_volume_30_to_99", False)):
+            out = L(prod_with(base + ref(completed_trades=n, volume_label=lab)))
+            self.assertEqual(out == [], ok, (n, lab, out))
+        self.assertIn("schema_violation", L(prod_with(base + ref(completed_trades="abc"))))
+        # a scenario run below 30 is a row-level matter: accepted with a matching label
+        sc29 = [f"FIELD run[sc1].{k}={v}" for k, v in
+                {**SC_FIELDS, "completed_trades": "29", "volume_label": "below_30"}.items()]
+        self.assertEqual(L(prod_with(base + ref() + scb + sc29)), [])
+        # synthetic channel: a mismatched label is still refused
+        syn = report("FIELD run[ref].completed_trades=29", "FIELD run[ref].volume_label=exploratory_volume_30_to_99",
+                     "FIELD run[ref].cost_kind=reference_zero_cost", N11_LINE)
+        self.assertIn("schema_violation", L(syn))
+
     def test_f1abc_reference_run_required_fields_and_ids(self):
         L = lint.lint_report
         rc = "anchor_absent,replay_not_comparable"

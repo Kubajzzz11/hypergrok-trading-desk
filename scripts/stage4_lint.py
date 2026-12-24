@@ -212,6 +212,29 @@ _RUN_REQUIRED = ("run_id", "body_sha256", "local_durable", "archive_L1", "replay
                  "funding_cash_flow", "claim_scope")
 
 
+def _check_run_consistency(fields, run_keys, status, add):
+    """G2 cross-field consistency: run[ref] is the reference_zero_cost run and every other run an
+    assumed_cost_scenario; completed_trades matches volume_label (29 below_30, 30 and 99 exploratory, 100 reached);
+    S4_COMPLETE needs the reference run at 30 or more completed trades. Malformed values are refused."""
+    for rid in run_keys:
+        kind = fields.get("run[%s].cost_kind" % rid)
+        if kind is not None and kind != ("reference_zero_cost" if rid == "ref" else "assumed_cost_scenario"):
+            add("schema_violation")
+        n = fields.get("run[%s].completed_trades" % rid)
+        if n is None:
+            continue
+        if not re.fullmatch(r"[0-9]+", n):
+            add("schema_violation")
+            continue
+        n = int(n)
+        want = "below_30" if n < 30 else ("exploratory_volume_30_to_99" if n < 100 else "volume_100_reached")
+        label = fields.get("run[%s].volume_label" % rid)
+        if label is not None and label != want:
+            add("schema_violation")
+        if rid == "ref" and n < 30 and status == "S4_COMPLETE":
+            add("schema_violation")
+
+
 def _check_run_blocks(fields, field_counts, run_keys, add):
     """Production S4_COMPLETE only (Rev 8 section 5, Rev 9 C.1/C.4, Rev 10 section 1): run ids follow the closed
     id format, exactly one reference run run[ref] exists, and every run block states every mandated field once."""
@@ -441,6 +464,13 @@ def lint_report(text, footer=REPORT_FOOTER):
             add("schema_violation")    # Rev 9 C.4: reason_codes is non-empty whenever data_status is not S4_COMPLETE
         elif not any(x in sch.CODE_SCOPES["INSUFFICIENT"] for x in fields["report.reason_codes"].split(",")):
             add("schema_violation")    # F3: at least one INSUFFICIENT-scope code; DOWNGRADE/ROW_LEVEL alone is not enough
+    if status in ("S4_COMPLETE", "S4_INSUFFICIENT_DATA", "S4_INVALID") and not minimal_invalid:
+        _rk = {}
+        for k in fields:
+            m = _RUN_KEY_RE.match(k)
+            if m:
+                _rk.setdefault(m.group(1), set()).add(m.group(2))
+        _check_run_consistency(fields, _rk, status, add)
     if status in ("S4_COMPLETE", "S4_INSUFFICIENT_DATA"):
         _check_downgrade_codes(fields, field_counts, channel, status, add)
     if "report.reason_codes" in fields:
