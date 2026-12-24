@@ -20,6 +20,7 @@ import backtest_repro as repro  # noqa: E402
 from backtest.dataset import load_dataset  # noqa: E402
 from backtest.dsl import parse_strategy  # noqa: E402
 from backtest.engine import RunConfig, render_report, run_backtest  # noqa: E402
+from backtest.evaluator import DECIMAL_CONTEXT as _C  # noqa: E402
 
 EXTRA_LIMITATIONS = (
     "Funding cash flow is not modelled and no funding series was collected; net PnL excludes funding.",
@@ -70,7 +71,7 @@ def stage3_report_text(result):
     return "\n".join(lines) + "\n" + "\n".join(f"Stage 3 limitation: {x}" for x in EXTRA_LIMITATIONS)
 
 
-def write_case(out_dir, result, stored):
+def write_case(out_dir, result, stored, bars=None):
     out_dir.mkdir(parents=True)
     equity = Decimal(dict(result.config)["initial_equity"])
     rows = []
@@ -106,11 +107,62 @@ def write_case(out_dir, result, stored):
         "losing_streak_longest": _longest_losing_streak(result.trades),
         "limitations": stage3_limitations(result),
     }
+    bench = None if bars is None else buy_and_hold_benchmark(result, bars)
+    if bench is not None:
+        summary["benchmark_buy_and_hold"] = bench
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     text = stage3_report_text(result)
+    if bench is not None:
+        text += (f"\nBenchmark buy-and-hold (same window, fee and slippage): net PnL {bench['net_pnl']}, return {bench['return']}, "
+                 f"max close-sampled drawdown fraction {bench['max_drawdown_fraction']}, fees {bench['total_fees']}.\n"
+                 f"Benchmark convention: {BENCHMARK_CONVENTION}")
     text += f"\nRun record: {stored.run_id} ({stored.storage_status}, format_version {stored.format_version})\n"
     (out_dir / "report.txt").write_text(text)
     return summary
+
+
+BENCHMARK_CONVENTION = (
+    "Buy-and-hold benchmark: one long position sized to use all initial equity (quantity = equity / (buy fill x (1 + fee))), "
+    "bought at the open of the first simulated bar (the first bar the strategy could fill on) at the reference open x (1 + "
+    "slippage), and liquidated at the close of the last simulated bar at close x (1 - slippage). The same taker fee and "
+    "slippage as the strategy case are charged on both legs. Spread, liquidity, latency, margin and funding are not modelled. "
+    "Net PnL here excludes funding. Drawdown is close-sampled, peak seeded with initial equity, with the last point replaced "
+    "by the liquidated equity. Hypothetical accounting only; not a trade approval or evidence of future results.")
+
+
+def buy_and_hold_benchmark(result, bars):
+    """Pure offline benchmark over the strategy's own simulated window. `result` is the engine result of the strategy case
+    (config, equity curve times) and `bars` the same loaded dataset bars. Returns None when the run simulated no bars."""
+    if not result.equity_curve:
+        return None
+    cfg = dict(result.config)
+    equity0, fee_bps, slip_bps = (Decimal(cfg[k]) for k in ("initial_equity", "taker_fee_bps", "slippage_bps"))
+    fee = _C.divide(fee_bps, Decimal(10000))
+    slip = _C.divide(slip_bps, Decimal(10000))
+    by_close = {b.close_time_ms: i for i, b in enumerate(bars)}
+    first = by_close[result.equity_curve[0][0]]
+    last = by_close[result.equity_curve[-1][0]]
+    window = bars[first:last + 1]
+    entry = _C.multiply(window[0].open, _C.add(Decimal(1), slip))
+    qty = _C.divide(equity0, _C.multiply(entry, _C.add(Decimal(1), fee)))
+    entry_fee = _C.multiply(_C.multiply(qty, entry), fee)
+    cash = _C.subtract(equity0, _C.add(_C.multiply(qty, entry), entry_fee))
+    exit_price = _C.multiply(window[-1].close, _C.subtract(Decimal(1), slip))
+    exit_fee = _C.multiply(_C.multiply(qty, exit_price), fee)
+    final = _C.add(cash, _C.subtract(_C.multiply(qty, exit_price), exit_fee))
+    curve = [_C.add(cash, _C.multiply(qty, b.close)) for b in window[:-1]] + [final]
+    peak, worst = equity0, Decimal(0)
+    for e in curve:
+        peak = max(peak, e)
+        if peak > 0:
+            worst = max(worst, _C.divide(_C.subtract(peak, e), peak))
+    net = _C.subtract(final, equity0)
+    return {"convention": BENCHMARK_CONVENTION, "first_bar_close_time_ms": window[0].close_time_ms,
+            "last_bar_close_time_ms": window[-1].close_time_ms, "simulated_bars": len(window),
+            "entry_fill": str(entry), "exit_fill": str(exit_price), "quantity": str(qty),
+            "total_fees": str(_C.add(entry_fee, exit_fee)), "net_pnl": str(net),
+            "return": str(_C.divide(net, equity0)), "ending_equity": str(final),
+            "max_drawdown_fraction": str(worst)}
 
 
 def _longest_losing_streak(trades):
@@ -175,7 +227,7 @@ def main(argv=None):
                            score_start_ms=a.score_start_ms, score_end_ms=a.score_end_ms)
         result = run_backtest(spec, dataset, config)
         stored = repro.store_run(a.run_root, result, a.archive)
-        summary = write_case(a.out / f"slippage_{slip}bps", result, stored)
+        summary = write_case(a.out / f"slippage_{slip}bps", result, stored, dataset.bars)
         index["cases"][str(slip)] = {"run_id": stored.run_id, "verdict": result.verdict, "completed_trades": summary["completed_trades"],
                                      "archive_classification": repro.classify_run(stored, a.archive).level}
     (a.out / "index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")

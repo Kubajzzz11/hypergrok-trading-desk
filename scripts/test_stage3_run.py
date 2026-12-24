@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -182,6 +183,50 @@ class Stage3RunTest(unittest.TestCase):
     def test_missing_input_has_no_default(self):
         with self.assertRaises(SystemExit):
             stage3_run.main(["--bundle", str(self.bundle)])
+
+
+class BenchmarkTest(unittest.TestCase):
+    """Hand-computed buy-and-hold cases on tiny synthetic bars; no engine run, no data."""
+
+    @staticmethod
+    def make(equity, fee_bps, slip_bps, opens_closes, margin=1):
+        from types import SimpleNamespace as NS
+        bars = [NS(close_time_ms=1000 * (i + 1) - 1, open=Decimal(o), close=Decimal(c)) for i, (o, c) in enumerate(opens_closes)]
+        sim = bars[margin:len(bars) - margin]  # the engine simulates an inner window; outer bars must be ignored
+        result = NS(config=(("initial_equity", equity), ("taker_fee_bps", fee_bps), ("slippage_bps", slip_bps)),
+                    equity_curve=tuple((b.close_time_ms, Decimal(0)) for b in sim))
+        return result, bars
+
+    def test_zero_cost_window_curve_and_drawdown(self):
+        result, bars = self.make("10000", "0", "0", [("1", "1"), ("100", "102"), ("101", "99"), ("99", "101"), ("500", "500")])
+        b = stage3_run.buy_and_hold_benchmark(result, bars)
+        self.assertEqual(b["simulated_bars"], 3)
+        self.assertEqual(Decimal(b["quantity"]), 100)
+        self.assertEqual(Decimal(b["net_pnl"]), 100)  # 100 x (101 - 100); the outer bars are not used
+        self.assertEqual(Decimal(b["return"]), Decimal("0.01"))
+        # marks 10200, 9900, then liquidated 10100: peak 10200, trough 9900
+        self.assertEqual(Decimal(b["max_drawdown_fraction"]), stage3_run._C.divide(Decimal(300), Decimal(10200)))
+
+    def test_fee_charged_on_both_legs(self):
+        result, bars = self.make("10100", "100", "0", [("1", "1"), ("100", "105"), ("100", "110"), ("1", "1")])
+        b = stage3_run.buy_and_hold_benchmark(result, bars)
+        self.assertEqual(Decimal(b["quantity"]), 100)  # 10100 / (100 x 1.01)
+        self.assertEqual(Decimal(b["total_fees"]), 210)  # 100 on entry + 110 on exit
+        self.assertEqual(Decimal(b["ending_equity"]), 10890)
+        self.assertEqual(Decimal(b["net_pnl"]), 790)
+
+    def test_slippage_is_adverse_on_both_legs(self):
+        result, bars = self.make("11000", "0", "1000", [("1", "1"), ("100", "100"), ("1", "1")])
+        b = stage3_run.buy_and_hold_benchmark(result, bars)
+        self.assertEqual(Decimal(b["entry_fill"]), 110)
+        self.assertEqual(Decimal(b["exit_fill"]), 90)
+        self.assertEqual(Decimal(b["net_pnl"]), -2000)  # 100 x (90 - 110)
+
+    def test_no_simulated_bars_gives_no_benchmark_and_convention_is_explicit(self):
+        from types import SimpleNamespace as NS
+        self.assertIsNone(stage3_run.buy_and_hold_benchmark(NS(config=(), equity_curve=()), []))
+        for word in ("Spread", "funding", "liquidity"):
+            self.assertIn(word, stage3_run.BENCHMARK_CONVENTION)
 
 
 if __name__ == "__main__":
