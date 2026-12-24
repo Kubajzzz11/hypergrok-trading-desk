@@ -223,6 +223,15 @@ def _check_downgrade_codes(fields, field_counts, channel, status, add):
         return
     need = _derived_downgrades(fields, status)
     if status == "S4_COMPLETE":
+        # Rev 9 C.4 / Rev 10 section 2: production S4_COMPLETE carries at least one run block, and every run block
+        # states local_durable, archive_L1 and replay (the facts the downgrade rules derive from).
+        run_keys = {}
+        for k in fields:
+            m = _RUN_KEY_RE.match(k)
+            if m:
+                run_keys.setdefault(m.group(1), set()).add(m.group(2))
+        if not run_keys or any(not {"local_durable", "archive_L1", "replay"} <= ks for ks in run_keys.values()):
+            add("schema_violation")
         if not listed or field_counts.get("report.reason_codes") != 1:
             add("schema_violation")             # production COMPLETE always has a downgrade while anchors are disabled
             return
