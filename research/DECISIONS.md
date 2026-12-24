@@ -31,4 +31,36 @@ Status: synthetic fixtures only. Separate from the ETH engine, Stage 3 and Stage
 - Daily bars only. No intraday gaps, halts, limit-up or limit-down, lot sizes or borrow.
 - Open-price fills ignore market impact and queue position.
 - Dividends use a single cash amount per share, with no withholding.
-- Not registered in `scripts/check.sh`, because that change was not approved. Run with `python3 research/test_paper_sim.py`.
+- Research tests now run in the repository check: `scripts/check.sh` (the command CI runs) executes `python3 -m unittest discover -s research -p 'test_*.py'`. `.github/workflows/ci.yml` is unchanged. Registration is guarded by `research/test_ci_registration.py`.
+
+## Issue #36 research-integrity pass (simulator `paper_sim_v2`, evaluator `evaluate_v2`, candidate `momentum_trend_v1.1`)
+
+Synthetic fixtures only. No data, network, broker or credential was used. Every change below was made test-first.
+
+### Execution truth (H1, M1, L8)
+- Targets (strategy intent, `decisions`, diagnostics) are separate from realised holdings (`fills`, `snapshots`). Fills are never fed back into the strategy.
+- Every fill logs `requested_shares`, `filled_shares` (equal to `shares`) and `partial`. An unaffordable buy is a `buy_unaffordable` event with `requested_shares`, `filled_shares` 0 and `reason`. A missing fill-day bar is a `skipped_missing_bar` event with `reason` and `filled_shares` 0. Sorted symbol order can still starve a later symbol of cash. That is logged, not hidden.
+- `snapshots`: one per session, after the close mark: cash, shares, close used, market value, equity, realised weights, cash weight and `stale_close` symbols. They are part of `log_sha256`.
+- Each decision has a `status`: `hold`, `order_pending` or `final_decision_not_filled`. A decision on the last run date can never fill (`filled: False`, plus the `final_decision_not_filled` event).
+- `evaluate.reconcile(bars, result, costs=None)` rebuilds state from the bars and the costs stored in the result. It rejects fills outside the run dates, unknown symbols or bad sides, missing bars, wrong `ref_open`, price or fee, non-whole or inconsistent quantities, a `decided` date that is not an earlier run date, `cash_after` drift, split/dividend event mismatches, a tampered equity curve or snapshot, and wrong ending cash or shares. An explicit `costs` argument must equal the stored costs.
+- Not verified: that `requested_shares` equals the target implied by the decision weights. Only internal consistency is checked. Stored costs are trusted only to the extent that the run identity (below) binds them.
+
+### Run identity (H2, L5)
+- `log_hash` canonicalises JSON (sorted keys, Decimals as exact plain text with trailing zeros removed, so `1.0` equals `1`) and rejects floats and unknown types.
+- `candidate_sha256` is the hash of an `identity` record: bars digest (all supplied bars, sorted, all of open/close/dividend/split), sorted universe, costs, initial cash, requested and effective date range, strategy id/version/parameters, simulator and evaluator schema versions, diagnostics digest and simulator log digest.
+- `momentum_trend_v1.1` is a semantic version bump over the code at 7b00e66 (action labels) and also covers every later change on this branch. Hashes from the Issue #35 branches are not reproducible. Parameters are unchanged from v1.
+
+### Data quality (M4, M5)
+- Sessions come from the union calendar of the universe's histories. On a rebalance a symbol needs a bar on the decision date and on every session of the last 253 union sessions. Otherwise it is excluded with `stale_last_bar`, `gapped_history`, or `insufficient_history` (short or new listing). A symbol becomes eligible only after a full window of real history.
+- Limit: a session missing for every symbol in the universe is not in the union, so it is undetectable without an external exchange calendar. Not solved here, because that needs a data and licence decision.
+- Universe: the fixed ETF list is a pre-registered research universe. It is not survivorship-free and not point-in-time. Listing-history and membership limits remain. Nothing here claims otherwise.
+
+### Diagnostic semantics (M2, M3)
+- Non-rebalance dates write one `NO_ORDER` row. `HOLD`, `BUY`, `SELL` and `NO_TRADE` appear only on rebalance rows, with `change_type` in `open | increase | reduce | close | unchanged`.
+- BUY/SELL give the direction of the target weight only. They never prove a fill. The simulator restores target shares each rebalance, so a symbol with an unchanged target can trade after price drift (tested). The wording is in `momentum_trend.ACTION_SEMANTICS` and is hashed with the diagnostics.
+
+### Remaining audit notes (L3, L4, L6, L7)
+- L3: the strategy runs at precision 50 even when called outside `paper_sim.run`.
+- L4: split-free symbols build history incrementally, value-identical to `split_adjusted_closes` (equivalence test with splits, gaps, late listings and a start date). A symbol with a split falls back to the reference function.
+- L6: dividends are price-only for signals and paid to cash by the simulator, so signal returns understate total return. A total-return signal would be a new strategy version.
+- L7: a start date in mid-month, with earlier bars supplied, does not rebalance on that date. The first rebalance is the next month's first session, because history before `start` still counts for the first-session rule. Without earlier bars, the first date counts as a first session (insufficient history, so all cash).

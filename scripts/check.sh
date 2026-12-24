@@ -141,6 +141,8 @@ python3 scripts/test_stop_cost.py
 python3 scripts/test_account_read.py
 python3 scripts/test_desk_doctor.py
 python3 scripts/test_research_dataset.py
+# Isolated daily-equity research simulator, evaluator and momentum_trend_v1 candidate (synthetic fixtures only).
+python3 -m unittest discover -s research -p 'test_*.py'
 python3 scripts/test_exchange_write_gate.py
 python3 scripts/test_standing_mandate.py
 
