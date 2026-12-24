@@ -107,9 +107,53 @@ def chronological_split(dates, fractions=(Decimal("0.5"), Decimal("0.25"), Decim
     return out
 
 
+def canonical_decimal(x):
+    """Plain-notation, trailing-zero-free text for a finite Decimal: 1.0 and 1 and 1E+0 all give '1'.
+
+    Exact (no context rounding), so spelling never changes a hash and no digit is ever lost.
+    """
+    d = D(x)
+    if not d.is_finite():
+        raise ValueError("cannot canonicalize a non-finite Decimal")
+    sign, digits, exp = d.as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    if digits == [0]:
+        return "0"
+    text = "".join(map(str, digits))
+    if exp >= 0:
+        text += "0" * exp
+    elif -exp >= len(text):
+        text = "0." + "0" * (-exp - len(text)) + text
+    else:
+        text = text[:exp] + "." + text[exp:]
+    return ("-" if sign else "") + text
+
+
+def _canon(obj):
+    if isinstance(obj, Decimal):
+        return "dec:" + canonical_decimal(obj)
+    if isinstance(obj, (bool, int, str)) or obj is None:
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _canon(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_canon(v) for v in obj]
+    raise TypeError(f"not canonically hashable: {type(obj).__name__}")  # floats and others are rejected
+
+
 def log_hash(obj):
-    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+    """SHA-256 of a canonical JSON form: sorted keys, canonical Decimals, no floats."""
+    text = json.dumps(_canon(obj), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def bars_digest(bars):
+    """Digest of ALL supplied bars (sorted symbols and dates; open, close, dividend, split), independent of order."""
+    return log_hash({s: [[d, b.open, b.close, b.dividend, b.split] for d, b in sorted(bars[s].items())]
+                     for s in sorted(bars)})
 
 
 def run(bars, strategy, initial_cash, costs, start=None, end=None):

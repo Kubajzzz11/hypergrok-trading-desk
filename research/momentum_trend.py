@@ -10,9 +10,13 @@ import re
 from decimal import Decimal, ROUND_DOWN, localcontext
 from types import MappingProxyType
 
+from . import evaluate as ev
 from . import paper_sim as ps
 
 STRATEGY_ID = "momentum_trend_v1"
+# Semantic version of the candidate's observable behaviour. Parameters are frozen at v1; 1.1 covers the action-label
+# change (7b00e66) and every diagnostic/eligibility change on the issue-36 branch. It is part of the run identity.
+STRATEGY_VERSION = "momentum_trend_v1.1"
 
 # Frozen, versioned parameters. Any change is a new strategy version (momentum_trend_v2), not an edit.
 PARAMS = MappingProxyType({
@@ -113,7 +117,7 @@ class MomentumTrendV1:
         hist = {s: history[s] for s in self.symbols if s in history}
         if not is_first_session(date, hist):
             self.diagnostics.append({
-                "strategy": STRATEGY_ID, "date": date, "rebalance": False, "symbol": None,
+                "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": False, "symbol": None,
                 "action": "HOLD", "reason": "non_rebalance_day"})
             return None
         feats = {s: features([c for _, c in hist[s]]) if s in hist else None for s in self.symbols}
@@ -135,7 +139,7 @@ class MomentumTrendV1:
             else:
                 action = "NO_TRADE"  # zero before and zero now
             self.diagnostics.append({
-                "strategy": STRATEGY_ID, "date": date, "rebalance": True, "symbol": s,
+                "strategy": STRATEGY_ID, "strategy_version": STRATEGY_VERSION, "date": date, "rebalance": True, "symbol": s,
                 "momentum": f and f["momentum"], "close": f and f["close"], "sma": f and f["sma"],
                 "trend_ok": f and f["trend_ok"], "vol": f and f["vol"], "reason": reasons[s],
                 "rank": rank.get(s), "selected": s in weights, "prev_weight": prev, "target_weight": w,
@@ -144,16 +148,32 @@ class MomentumTrendV1:
         return {s: w for s, w in weights.items() if w > 0}  # {} = all cash
 
     def diagnostics_sha256(self):
-        return ps.log_hash([STRATEGY_ID, dict(PARAMS), self.diagnostics])
+        return ps.log_hash([STRATEGY_ID, STRATEGY_VERSION, dict(PARAMS), self.diagnostics])
 
 
 def run_candidate(bars, symbols, initial_cash, costs, start=None, end=None):
-    """Run the candidate through the unchanged simulator. Simulator API and its log hash are untouched.
+    """Run the candidate through the simulator and return its full, hashed identity.
 
-    candidate_sha256 binds the simulator log hash to the diagnostics hash (which includes PARAMS).
+    candidate_sha256 = hash(identity), where identity binds: a digest of ALL supplied bars, the sorted universe,
+    costs, initial cash, requested and effective date range, strategy id/version/parameters, simulator and evaluator
+    schema versions, the diagnostics digest and the simulator log digest. Decimals are canonicalised.
     """
     strat = MomentumTrendV1(symbols)
     result = ps.run(bars, strat, initial_cash, costs, start, end)
     dh = strat.diagnostics_sha256()
+    eq_dates = [d for d, _ in result["equity"]]
+    identity = {
+        "strategy": {"id": STRATEGY_ID, "version": STRATEGY_VERSION, "params": dict(PARAMS)},
+        "sim_schema_version": ps.SIM_SCHEMA_VERSION,
+        "eval_schema_version": ev.EVAL_SCHEMA_VERSION,
+        "bars_sha256": ps.bars_digest(bars),
+        "universe": list(strat.symbols),
+        "costs": dict(result["costs"]),
+        "initial_cash": result["initial_cash"],
+        "range": {"requested": {"start": start, "end": end},
+                  "effective": {"first": eq_dates[0], "last": eq_dates[-1], "sessions": len(eq_dates)}},
+        "diagnostics_sha256": dh,
+        "simulator_log_sha256": result["log_sha256"],
+    }
     return {"result": result, "diagnostics": strat.diagnostics, "diagnostics_sha256": dh,
-            "candidate_sha256": ps.log_hash([result["log_sha256"], dh])}
+            "identity": identity, "candidate_sha256": ps.log_hash(identity)}
