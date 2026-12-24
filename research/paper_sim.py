@@ -7,13 +7,17 @@ Rules (see research/DECISIONS.md):
 - Costs: fee_bps on notional, plus adverse (spread_bps/2 + slippage_bps) on price.
 - Corporate actions take effect at the start of their date, before fills:
   split first, then dividend (dividend is per post-split share).
+- Fractional shares from a split are paid out as cash in lieu at that day's open
+  (no costs); positions therefore always stay whole shares.
+- A strategy returns weights (a target, rebalanced next open; {} means all cash) or
+  None (hold: place no order). Hold is distinct from a target of unchanged weights.
 - Missing bar on the fill day: that order is skipped and logged.
 All arithmetic is exact Decimal. Synthetic data only.
 """
 import hashlib
 import json
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, ROUND_FLOOR, localcontext
 
 BPS = Decimal(10000)
 
@@ -29,6 +33,18 @@ class Bar:
     dividend: Decimal = Decimal(0)  # cash per share, effective on this date (ex-date)
     split: Decimal = Decimal(1)     # new shares per old share, effective on this date
 
+    def __post_init__(self):
+        vals = [D(v) for v in (self.open, self.close, self.dividend, self.split)]
+        if not all(v.is_finite() for v in vals):
+            raise ValueError("bar values must be finite")
+        o, c, dv, sp = vals
+        if o <= 0 or c <= 0:
+            raise ValueError("prices must be positive")
+        if dv < 0:
+            raise ValueError("dividend must be non-negative")
+        if sp <= 0:
+            raise ValueError("split ratio must be positive")
+
 
 @dataclass(frozen=True)
 class Costs:
@@ -37,9 +53,15 @@ class Costs:
     slippage_bps: Decimal = Decimal(0)
 
     def __post_init__(self):
-        for v in (self.fee_bps, self.spread_bps, self.slippage_bps):
-            if D(v) < 0:
-                raise ValueError("costs must be non-negative")
+        vals = [D(v) for v in (self.fee_bps, self.spread_bps, self.slippage_bps)]
+        if not all(v.is_finite() for v in vals):
+            raise ValueError("costs must be finite")
+        if any(v < 0 for v in vals):
+            raise ValueError("costs must be non-negative")
+        if self.price_adj() >= 1:
+            raise ValueError("price adjustment (spread/2 + slippage) must be below 100%")
+        if D(self.fee_bps) >= BPS:
+            raise ValueError("fee_bps must be below 100%")
 
     def price_adj(self):
         return (D(self.spread_bps) / 2 + D(self.slippage_bps)) / BPS
@@ -52,9 +74,10 @@ def make_bars(rows):
         out[sym] = {}
         for date, r in series.items():
             r = [D(v) for v in r]
-            if r[0] <= 0 or r[1] <= 0:
-                raise ValueError(f"non-positive price {sym} {date}")
-            out[sym][date] = Bar(*r)
+            try:
+                out[sym][date] = Bar(*r)
+            except ValueError as e:
+                raise ValueError(f"{sym} {date}: {e}") from None
     return out
 
 
@@ -87,7 +110,7 @@ def log_hash(obj):
 
 
 def run(bars, strategy, initial_cash, costs, start=None, end=None):
-    """Run the simulation. strategy(date, history) -> {symbol: weight}.
+    """Run the simulation. strategy(date, history) -> {symbol: weight} or None (hold).
 
     history is {symbol: [(date, split_adjusted_close), ...]} with dates <= decision date.
     """
@@ -97,8 +120,8 @@ def run(bars, strategy, initial_cash, costs, start=None, end=None):
 
 
 def _run(bars, strategy, cash, costs, start, end):
-    if cash <= 0:
-        raise ValueError("initial_cash must be positive")
+    if not cash.is_finite() or cash <= 0:
+        raise ValueError("initial_cash must be finite and positive")
     dates = sorted({d for s in bars.values() for d in s})
     dates = [d for d in dates if (start is None or d >= start) and (end is None or d <= end)]
     symbols = sorted(bars)
@@ -117,9 +140,14 @@ def _run(bars, strategy, cash, costs, start, end):
             if b is None or shares[s] == 0:
                 continue
             if b.split != 1:
-                shares[s] *= b.split
-                events.append({"date": t, "symbol": s, "event": "split", "ratio": b.split, "shares_after": shares[s]})
-            if b.dividend:
+                new = shares[s] * b.split
+                whole = new.to_integral_value(rounding=ROUND_FLOOR)
+                lieu = (new - whole) * b.open  # fractional entitlement paid as cash, no costs
+                shares[s] = whole
+                cash += lieu
+                events.append({"date": t, "symbol": s, "event": "split", "ratio": b.split,
+                               "shares_after": whole, "cash_in_lieu": lieu})
+            if b.dividend and shares[s] > 0:
                 amt = shares[s] * b.dividend
                 cash += amt
                 events.append({"date": t, "symbol": s, "event": "dividend", "amount": amt, "cash_after": cash})
@@ -167,7 +195,15 @@ def _run(bars, strategy, cash, costs, start, end):
         eq = cash + sum(shares[s] * last_close.get(s, 0) for s in symbols)
         equity.append((t, eq))
         history = {s: split_adjusted_closes(bars, s, t) for s in symbols if any(d <= t for d in bars[s])}
-        weights = {s: D(w) for s, w in strategy(t, history).items()}
+        raw = strategy(t, history)
+        if raw is None:  # hold: no order, existing positions untouched
+            decisions.append({"date": t, "weights": None})
+            if t == dates[-1]:
+                events.append({"date": t, "event": "final_decision_not_filled"})
+            continue
+        weights = {s: D(w) for s, w in raw.items()}
+        if not all(w.is_finite() for w in weights.values()):
+            raise ValueError("weights must be finite")
         if any(w < 0 for w in weights.values()) or sum(weights.values()) > 1:
             raise ValueError("weights must be non-negative and sum to <= 1 (long-only, no leverage)")
         if any(s not in bars for s in weights):
@@ -184,14 +220,17 @@ def _run(bars, strategy, cash, costs, start, end):
 
 
 def equal_weight_hold(symbols):
-    """Baseline: equal weight in `symbols`, set once on the first decision, never rebalanced."""
-    state = {}
+    """True buy-and-hold: equal-weight initial allocation on the first decision, then hold (None).
+
+    Stateful: use a fresh instance per run. If the initial order is skipped (missing bar), it is not retried.
+    """
+    state = {"done": False}
 
     def strat(date, history):
-        if "w" not in state:
-            state["w"] = {s: Decimal(1) / len(symbols) for s in symbols}
-            return state["w"]
-        return state["w"]
+        if state["done"]:
+            return None
+        state["done"] = True
+        return {s: Decimal(1) / len(symbols) for s in symbols}
     return strat
 
 

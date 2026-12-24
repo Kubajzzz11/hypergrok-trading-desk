@@ -1,19 +1,33 @@
 """Independent evaluation: recomputes state from logs only, never from simulator internals."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR, localcontext
 
 
 def reconcile(bars, result):
-    """Replay fills + corporate actions from the logs; return (ok, details)."""
+    """Replay fills + corporate actions from the logs; return (ok, details).
+
+    Bounded to the dates in result["equity"] (the run's start..end) and uses the simulator's precision (50).
+    """
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return _reconcile(bars, result)
+
+
+def _reconcile(bars, result):
     cash, sh = Decimal(result["initial_cash"]), {}
     fills = {}
     for f in result["fills"]:
         fills.setdefault(f["date"], []).append(f)
-    for t in sorted({d for s in bars.values() for d in s}):
+    for t in [d for d, _ in result["equity"]]:
         for s in sorted(bars):
             b = bars[s].get(t)
             if b and sh.get(s, 0):
-                sh[s] *= b.split
-                cash += sh[s] * b.dividend
+                if b.split != 1:
+                    new = sh[s] * b.split
+                    whole = new.to_integral_value(rounding=ROUND_FLOOR)
+                    cash += (new - whole) * b.open
+                    sh[s] = whole
+                if b.dividend and sh[s] > 0:
+                    cash += sh[s] * b.dividend
         for f in fills.get(t, []):
             n, gross = f["shares"], f["shares"] * f["price"]
             if f["side"] == "buy":

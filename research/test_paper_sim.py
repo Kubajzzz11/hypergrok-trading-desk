@@ -109,6 +109,98 @@ class SimTests(unittest.TestCase):
         self.assertLess(parts[0][-1], parts[1][0])
         self.assertLess(parts[1][-1], parts[2][0])
 
+    def test_true_buy_and_hold_multi_asset(self):
+        bars = ps.make_bars({
+            "A": {"d1": (100, 100), "d2": (100, 110), "d3": (120, 130), "d4": (150, 140), "d5": (90, 95)},
+            "B": {"d1": (50, 50), "d2": (50, 45), "d3": (40, 30, 1), "d4": (25, 28), "d5": (80, 70, "0.5")},
+        })
+        r = ps.run(bars, ps.equal_weight_hold(["A", "B"]), 1000, FREE)
+        self.assertEqual([(f["date"], f["symbol"], f["side"], f["shares"]) for f in r["fills"]],
+                         [("d2", "A", "buy", D(5)), ("d2", "B", "buy", D(10))])  # initial allocation only
+        self.assertEqual(r["decisions"][0]["weights"], {"A": D("0.5"), "B": D("0.5")})
+        self.assertTrue(all(d["weights"] is None for d in r["decisions"][1:]))  # hold, not target weights
+        self.assertEqual(r["shares"], {"A": D(5), "B": D(10)})
+        self.assertEqual(r["cash"], D(15))                       # dividends only: 10*1 + 10*0.5
+        self.assertEqual(r["equity"][-1][1], D(1190))            # 15 + 5*95 + 10*70
+        self.assertFalse([e for e in r["events"] if e["event"] == "buy_unaffordable"])
+        self.assertTrue(ev.reconcile(bars, r)[0])
+
+    def test_hold_is_distinct_from_empty_target(self):
+        bars = ps.make_bars({"A": {f"d{i}": (100, 100) for i in range(1, 5)}})
+        plan = {"d1": {"A": D(1)}, "d2": None, "d3": {}, "d4": None}
+        r = ps.run(bars, lambda d, h: plan[d], 1000, FREE)
+        self.assertEqual([(f["date"], f["side"]) for f in r["fills"]], [("d2", "buy"), ("d4", "sell")])
+        self.assertEqual(r["shares"]["A"], 0)
+
+    def test_reconcile_is_bounded_to_run_dates(self):
+        rows = {"A": {f"d{i}": (100, 100) for i in range(1, 8)}}
+        rows["A"]["d1"] = (100, 100, "1", 2)      # before start
+        rows["A"]["d6"] = (100, 100, "1", 2)      # after end
+        rows["A"]["d7"] = (100, 100, "1")
+        bars = ps.make_bars(rows)
+        r = ps.run(bars, ps.equal_weight_hold(["A"]), 1000, FREE, start="d2", end="d5")
+        self.assertEqual([d for d, _ in r["equity"]], ["d2", "d3", "d4", "d5"])
+        self.assertEqual(r["shares"]["A"], D(10))
+        self.assertTrue(ev.reconcile(bars, r)[0])  # unbounded replay would apply the d6 split and fail
+
+    def test_reconcile_start_end_with_actions_and_fractional_costs(self):
+        rows = {s: {f"d{i}": (D("33.33") + i + k, D("33.77") + i + k) for i in range(1, 9)} for k, s in enumerate("AB")}
+        rows["A"]["d4"] = (20, 21, "0.17", D("1.5"))   # 3-for-2 inside the window
+        rows["A"]["d9"] = (20, 21, "1", 2)
+        bars = ps.make_bars(rows)
+        costs = ps.Costs(D("7.7"), D("3.3"), D("1.3"))
+        strat = ps.sma_trend(1, 2, ["A", "B"])
+        r = ps.run(bars, strat, 5000, costs, start="d2", end="d8")
+        self.assertTrue(r["fills"])
+        self.assertTrue(ev.reconcile(bars, r)[0])
+
+    def test_reconcile_precision_matches_simulator(self):
+        # exact products exceed 28 digits; default-precision replay would round and disagree
+        bars = ps.make_bars({"A": {"d1": ("123456789.123456789", 1), "d2": ("123456789.123456789", 1)}})
+        costs = ps.Costs(D("7.77"), D("3.01"), D("1.5"))
+        r = ps.run(bars, ps.equal_weight_hold(["A"]), D("10") ** 12, costs)
+        self.assertTrue(r["fills"])
+        self.assertGreater(len(str(r["fills"][0]["fee"]).replace(".", "")), 28)
+        self.assertTrue(ev.reconcile(bars, r)[0])
+
+    def test_fractional_split_cash_in_lieu(self):
+        bars = ps.make_bars({"A": {"d1": (100, 100), "d2": (100, 100), "d3": (40, 40, "1", "1.5")}})
+        r = ps.run(bars, lambda d, h: {"A": D(1)} if d == "d1" else None, 500, FREE)
+        # d2 buy 5 @100; d3: 7.5 sh -> 7 whole + 0.5*40 = 20 cash in lieu; dividend 7*1
+        self.assertEqual(r["shares"]["A"], D(7))
+        self.assertEqual(r["cash"], D(27))
+        sp = [e for e in r["events"] if e["event"] == "split"][0]
+        self.assertEqual((sp["shares_after"], sp["cash_in_lieu"]), (D(7), D(20)))
+        self.assertTrue(ev.reconcile(bars, r)[0])
+
+    def test_reverse_split_can_leave_zero_shares(self):
+        bars = ps.make_bars({"A": {"d1": (10, 10), "d2": (10, 10), "d3": (20, 20, "1", "0.05")}})
+        r = ps.run(bars, lambda d, h: {"A": D("0.1")} if d == "d1" else None, 100, FREE)
+        self.assertEqual(r["shares"]["A"], D(0))
+        self.assertGreaterEqual(r["cash"], 0)
+        self.assertTrue(ev.reconcile(bars, r)[0])
+
+    def test_invalid_inputs_rejected(self):
+        bad_rows = [(100, 100, 0, 0), (100, 100, 0, -1), (100, 100, -1, 1),
+                    (100, 100, "NaN", 1), (100, 100, "Infinity", 1), (100, 100, 0, "NaN"),
+                    (100, 100, 0, "Infinity"), ("NaN", 100), (100, "Infinity"), (0, 100), (100, -1)]
+        for row in bad_rows:
+            with self.assertRaises(ValueError, msg=str(row)):
+                ps.make_bars({"A": {"d1": row}})
+        with self.assertRaises(ValueError):
+            ps.Bar(D(1), D(1), D(0), D(0))
+        for kw in ({"spread_bps": 20000}, {"slippage_bps": 10000}, {"spread_bps": 10000, "slippage_bps": 5000},
+                   {"fee_bps": "NaN"}, {"slippage_bps": "Infinity"}, {"fee_bps": -1}, {"fee_bps": 10000}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                ps.Costs(**{k: D(v) for k, v in kw.items()})
+        ps.Costs(spread_bps=D("19998"), slippage_bps=D(0))  # adj 0.9999 still allowed
+        bars = ps.make_bars({"A": {"d1": (100, 100), "d2": (100, 100)}})
+        for cash in ("NaN", "Infinity", 0, -5):
+            with self.assertRaises(ValueError):
+                ps.run(bars, hold_all("A"), D(cash), FREE)
+        with self.assertRaises(ValueError):
+            ps.run(bars, lambda d, h: {"A": D("NaN")}, 1000, FREE)
+
 
 if __name__ == "__main__":
     unittest.main()

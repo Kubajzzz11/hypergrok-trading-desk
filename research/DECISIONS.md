@@ -10,9 +10,15 @@ Status: synthetic fixtures only. Separate from the ETH engine, Stage 3 and Stage
 - Holdout: scored once, after the strategy and costs are frozen. A strategy changed after seeing results is a new experiment with a fresh holdout.
 - Costs: explicit `fee_bps` on notional, plus an adverse price adjustment of half the spread and `slippage_bps` on each side. Defaults are zero only in tests. Real runs must state sourced values.
 - Execution: close-of-t decision, next-open fill, whole shares, long-only, no leverage, no shorting, no margin.
-- Corporate actions: unadjusted prices. A split is applied at the start of its date (shares multiplied), then the dividend per post-split share is paid to cash. Taxes are not modelled. Strategies see split-adjusted closes.
+- Corporate actions: unadjusted prices. A split is applied at the start of its date (shares multiplied), then the dividend per post-split share is paid to cash. Fractional shares from a split are floored to whole shares and the remainder is paid as cash in lieu at that day's open, with no costs (a reverse split can leave zero shares). Taxes are not modelled. Strategies see split-adjusted closes.
 - Missing data: a missing fill-day bar skips that order and logs it. Nothing is interpolated, and equity carries the last known close.
 - Decision gates before any real-data use: separate maintainer approval for data source and licence, a frozen universe, sourced costs, and an independent review. None is granted here.
+
+## Correctness fix pass (after P0/P1 review)
+
+- Hold semantics: a strategy returns target weights (rebalanced at the next open; `{}` means all cash) or `None` (hold, no order). `equal_weight_hold` allocates once and then returns `None`, so it is true buy-and-hold. It is stateful: use a fresh instance per run. A skipped initial order is not retried.
+- `reconcile` replays only the dates in `result["equity"]` (the run's start to end) and uses precision 50 like the simulator.
+- Validation: split must be positive, dividend non-negative, all bar values finite, prices positive; costs finite and non-negative, `spread_bps/2 + slippage_bps` below 100%, `fee_bps` below 100%; initial cash and weights finite.
 
 ## P1 contents
 
