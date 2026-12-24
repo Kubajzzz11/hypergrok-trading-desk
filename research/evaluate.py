@@ -1,23 +1,32 @@
 """Independent evaluation: recomputes state from logs only, never from simulator internals."""
-from decimal import Decimal, ROUND_FLOOR, localcontext
+from decimal import (Context, Decimal, DivisionByZero, InvalidOperation, Overflow, ROUND_FLOOR, ROUND_HALF_EVEN,
+                     localcontext)
 
 
-EVAL_SCHEMA_VERSION = "evaluate_v2"  # v2: strict reconcile (fills vs bars and stored costs, equity/snapshot recompute)
+EVAL_SCHEMA_VERSION = "evaluate_v3"  # v3: orders derived from decisions, full snapshot schema recompute (v2: strict reconcile)
 BPS = Decimal(10000)
 
 
 def reconcile(bars, result, costs=None):
-    """Independently replay fills + corporate actions from the logs and the bars; return (ok, details).
+    """Independently replay decisions, orders and corporate actions from the logs and the bars; return (ok, details).
 
-    details["errors"] lists every mismatch. Checks: each fill's date/symbol/side/bar/ref_open/price/fee/quantities
-    against the bars and the costs stored in the result (an explicit `costs` must equal them), corporate-action
-    events, cash_after, the full close equity curve, per-session snapshots and the ending cash/shares.
-    Bounded to the dates in result["equity"] and uses the simulator's precision (50).
-    Not verified: that requested_shares equals the target implied by the strategy weights (only internal consistency).
+    details["errors"] lists every mismatch. For each run date the pending order set is DERIVED, not trusted: the
+    previous decision's weights, that day's corporate actions applied to the replayed holdings, the open prices and
+    the whole-share rule give the expected sells, buys, requested quantities, partial fills, unaffordable skips and
+    missing-bar skips; the logged fills and events must equal them exactly (no extra, omitted or duplicate rows).
+    Also checked: decision log shape/status/weights, fill price/fee/ref_open against the bars and the costs stored in
+    the result (an explicit `costs` must equal them), the full close equity curve, the complete snapshot schema, and
+    ending cash/shares. Deterministic: a fixed precision-50 context, whatever the ambient one.
+    Not verified: decision weights themselves (strategy intent) can only be checked for consistency with the orders;
+    the digest of the log (`log_sha256`) and the stored costs are bound by the candidate identity, not here.
     """
-    with localcontext() as ctx:
-        ctx.prec = 50
-        return _reconcile(bars, result, costs)
+    ctx = Context(prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999,
+                  traps=[InvalidOperation, DivisionByZero, Overflow])  # fixed: independent of the ambient context
+    with localcontext(ctx):
+        try:
+            return _reconcile(bars, result, costs)
+        except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError, IndexError) as exc:
+            return False, {"cash": None, "shares": {}, "errors": [f"malformed result: {type(exc).__name__}: {exc}"]}
 
 
 def _costs(result, costs, errors):
@@ -81,6 +90,86 @@ def _expected_snapshot(t, bars, cash, sh, last_close, eq):
             "stale_close": [s for s in syms if sh.get(s, 0) > 0 and t not in bars[s]]}
 
 
+DECISION_KEYS = {"date", "weights", "status", "filled"}
+
+
+def _check_decisions(decisions, run_dates, bars, errors):
+    """Validate the decision log against the run calendar; return the usable pending weights per run date.
+
+    Result[i] is the validated weights dict if the decision on run_dates[i] is a non-final `order_pending`, else None.
+    """
+    pend = [None] * len(run_dates)
+    if not isinstance(decisions, list) or len(decisions) != len(run_dates):
+        errors.append("decisions: one decision per run date is required")
+        return pend
+    for i, (t, d) in enumerate(zip(run_dates, decisions)):
+        final = i == len(run_dates) - 1
+        tag = f"decisions: {t}"
+        if not isinstance(d, dict) or set(d) != DECISION_KEYS:
+            errors.append(f"{tag}: record must have exactly the keys {sorted(DECISION_KEYS)}"); continue
+        if d["date"] != t:
+            errors.append(f"{tag}: decision date does not match the run date"); continue
+        w = d["weights"]
+        status = "final_decision_not_filled" if final else ("hold" if w is None else "order_pending")
+        if d["status"] != status or d["filled"] != (False if final else None):
+            errors.append(f"{tag}: status/filled must be {status!r}/{False if final else None!r}"); continue
+        if w is None:
+            continue
+        bad = (not isinstance(w, dict) or any(s not in bars for s in w)
+               or any(not isinstance(v, Decimal) or not v.is_finite() or v < 0 for v in w.values())
+               or sum(w.values(), Decimal(0)) > 1)
+        if bad:
+            errors.append(f"{tag}: invalid decision weights (known symbols, finite Decimal >= 0, sum <= 1)")
+            continue
+        if not final:
+            pend[i] = w
+    return pend
+
+
+def _derive_orders(t, weights, dd, bars, symbols, cash, sh, last_close, fee, adj):
+    """Expected fills/events on `t` for the previous decision `weights` (decided on `dd`), from the replayed state.
+
+    Returns (cash, fills, skipped, unaffordable); mutates `sh`. Mirrors the documented whole-share rule: target shares
+    = floor(weight * open equity / open); sells first, then buys capped by cash; sorted symbols.
+    """
+    opens = {s: bars[s][t].open for s in symbols if t in bars[s]}
+    skipped = [{"date": t, "symbol": s, "event": "skipped_missing_bar", "reason": "no_bar_on_fill_date",
+                "requested_shares": None, "filled_shares": Decimal(0)}
+               for s in sorted(set(weights) | {x for x in symbols if sh.get(x, 0) > 0})
+               if s not in opens and (weights.get(s, 0) > 0 or sh.get(s, 0) > 0)]
+    eq_open = cash + sum((sh.get(s, 0) * (opens.get(s) or last_close.get(s, 0)) for s in symbols), Decimal(0))
+    target = {s: (weights.get(s, Decimal(0)) * eq_open / opens[s]).to_integral_value(rounding=ROUND_FLOOR)
+              for s in symbols if s in opens}
+    fills, unaffordable = [], []
+    for side in ("sell", "buy"):
+        for s in sorted(target):
+            delta = target[s] - sh.get(s, 0)
+            if side == "sell" and delta < 0:
+                n = requested = -delta
+                px = opens[s] * (1 - adj)
+                f = n * px * fee
+                cash += n * px - f
+                sh[s] = sh.get(s, 0) - n
+            elif side == "buy" and delta > 0:
+                px = opens[s] * (1 + adj)
+                requested = delta
+                n = min(delta, (cash / (px * (1 + fee))).to_integral_value(rounding=ROUND_FLOOR))
+                if n <= 0:
+                    unaffordable.append({"date": t, "symbol": s, "event": "buy_unaffordable",
+                                         "reason": "insufficient_cash", "requested_shares": delta,
+                                         "filled_shares": Decimal(0)})
+                    continue
+                f = n * px * fee
+                cash -= n * px + f
+                sh[s] = sh.get(s, 0) + n
+            else:
+                continue
+            fills.append({"date": t, "symbol": s, "side": side, "shares": n, "ref_open": opens[s], "price": px,
+                          "fee": f, "cash_after": cash, "decided": dd, "requested_shares": requested,
+                          "filled_shares": n, "partial": n < requested})
+    return cash, fills, skipped, unaffordable
+
+
 def _reconcile(bars, result, costs):
     errors = []
     rates = _costs(result, costs, errors)
@@ -89,25 +178,25 @@ def _reconcile(bars, result, costs):
     run_set = set(run_dates)
     if not run_dates:
         return False, {"errors": errors + ["empty equity curve"], "cash": None, "shares": {}}
+    symbols = sorted(bars)
     calendar = sorted({d for s in bars.values() for d in s if run_dates[0] <= d <= run_dates[-1]})
     if run_dates != calendar:
         errors.append("equity dates are not the run calendar of the bars")
     cash, sh, last_close = Decimal(result["initial_cash"]), {}, {}
-    fills = {}
+    logged = {}
     for f in result["fills"]:
-        if _check_fill(f, bars, run_set, fee_rate, adj, errors):
-            fills.setdefault(f["date"], []).append(f)
+        _check_fill(f, bars, run_set, fee_rate, adj, errors)  # field-level diagnostics; state comes from derivation
+        logged.setdefault(f.get("date"), []).append(f)
+    for d in sorted(set(logged) - run_set, key=str):
+        errors.append(f"fills dated {d} are outside the run and do not match derived orders")
     snaps = result.get("snapshots", [])
     if [x.get("date") for x in snaps] != run_dates:
         errors.append("snapshot dates are not the run dates in order")
-    ev_split, ev_div, got_split, got_div = [], [], [], []
-    for e in result["events"]:
-        if e.get("event") == "split":
-            got_split.append((e["date"], e["symbol"], e["ratio"], e["shares_after"], e["cash_in_lieu"]))
-        elif e.get("event") == "dividend":
-            got_div.append((e["date"], e["symbol"], e["amount"], e["cash_after"]))
+    pend = _check_decisions(result.get("decisions"), run_dates, bars, errors)
+    exp = {k: [] for k in ("split", "dividend", "skipped_missing_bar", "buy_unaffordable",
+                           "final_decision_not_filled")}
     for i, t in enumerate(run_dates):
-        for s in sorted(bars):
+        for s in symbols:
             b = bars[s].get(t)
             if b and sh.get(s, 0):
                 if b.split != 1:
@@ -116,35 +205,49 @@ def _reconcile(bars, result, costs):
                     lieu = (new - whole) * b.open
                     cash += lieu
                     sh[s] = whole
-                    ev_split.append((t, s, b.split, whole, lieu))
+                    exp["split"].append({"date": t, "symbol": s, "event": "split", "ratio": b.split,
+                                         "shares_after": whole, "cash_in_lieu": lieu})
                 if b.dividend and sh[s] > 0:
                     amt = sh[s] * b.dividend
                     cash += amt
-                    ev_div.append((t, s, amt, cash))
-        for f in fills.get(t, []):
-            n, gross = f["shares"], f["shares"] * f["price"]
-            if f["side"] == "buy":
-                cash -= gross + f["fee"]
-                sh[f["symbol"]] = sh.get(f["symbol"], 0) + n
-            else:
-                cash += gross - f["fee"]
-                sh[f["symbol"]] = sh.get(f["symbol"], 0) - n
-            if cash < 0 or sh[f["symbol"]] < 0:
-                errors.append(f"negative cash or shares on {t}")
-            if f["cash_after"] != cash:
-                errors.append(f"fill {t} {f['symbol']}: cash_after does not match replay")
-        for s in bars:
+                    exp["dividend"].append({"date": t, "symbol": s, "event": "dividend", "amount": amt,
+                                            "cash_after": cash})
+        want = []
+        if i > 0 and pend[i - 1] is not None:
+            cash, want, skipped, unaff = _derive_orders(t, pend[i - 1], run_dates[i - 1], bars, symbols, cash, sh,
+                                                        last_close, fee_rate, adj)
+            exp["skipped_missing_bar"] += skipped
+            exp["buy_unaffordable"] += unaff
+        got = logged.get(t, [])
+        if got != want:
+            errors.append(f"fills on {t} do not match derived orders "
+                          f"(expected {[(f['symbol'], f['side'], str(f['shares']), str(f['requested_shares'])) for f in want]})")
+        if len(got) == len(want) and any(g.get("cash_after") != w["cash_after"] for g, w in zip(got, want)):
+            errors.append(f"fills on {t}: cash_after does not match replay")
+        if cash < 0 or any(v < 0 for v in sh.values()):
+            errors.append(f"negative cash or shares on {t}")
+        for s in symbols:
             if t in bars[s]:
                 last_close[s] = bars[s][t].close
-        eq = cash + sum((sh.get(s, 0) * last_close.get(s, 0) for s in sorted(bars)), Decimal(0))
+        eq = cash + sum((sh.get(s, 0) * last_close.get(s, 0) for s in symbols), Decimal(0))
         if result["equity"][i][1] != eq:
             errors.append(f"equity on {t} does not match recomputed equity")
         if i < len(snaps) and snaps[i] != _expected_snapshot(t, bars, cash, sh, last_close, eq):
             errors.append(f"snapshot on {t} does not match replay (full schema recomputed)")
-    if ev_split != got_split:
-        errors.append("split event log does not match replayed splits")
-    if ev_div != got_div:
-        errors.append("dividend event log does not match replayed dividends")
+        if i == len(run_dates) - 1:
+            exp["final_decision_not_filled"].append({"date": t, "event": "final_decision_not_filled"})
+    got_ev = {k: [] for k in exp}
+    for e in result["events"]:
+        if e.get("event") in got_ev:
+            got_ev[e["event"]].append(e)
+        else:
+            errors.append(f"unknown event type in the event log: {e.get('event')!r}")
+    for k, label in (("split", "replayed splits"), ("dividend", "replayed dividends")):
+        if got_ev[k] != exp[k]:
+            errors.append(f"{k} event log does not match {label}")
+    for k in ("skipped_missing_bar", "buy_unaffordable", "final_decision_not_filled"):
+        if got_ev[k] != exp[k]:
+            errors.append(f"{k} event log does not match derived orders")
     if cash != result["cash"]:
         errors.append("ending cash does not match replay")
     if any(sh.get(s, 0) != result["shares"].get(s, 0) for s in set(sh) | set(result["shares"])):
