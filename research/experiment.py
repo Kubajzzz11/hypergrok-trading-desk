@@ -228,9 +228,10 @@ def development_view(result):
     """The result without the holdout and full-range sections: all that any model-selection code may look at.
 
     This module never ranks or selects. The view exists so a caller can hand off train/validation numbers without
-    the holdout travelling with them.
+    the holdout travelling with them. It carries no run/experiment/bars/log digest: those bind the full-range bars and
+    logs and so change with the holdout. The full identity stays in the full report.
     """
-    keep = ("strategy_id", "strategy_version", "cost_scenario", "run_sha256", "reconciled", "development")
+    keep = ("strategy_id", "strategy_version", "cost_scenario", "reconciled", "development")
     return {"schema_version": result["schema_version"],
             "partitions": {n: result["partitions"][n] for n in ("train", "validation")},
             "runs": [{k: r[k] for k in keep} for r in result["runs"]],
