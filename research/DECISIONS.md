@@ -89,7 +89,7 @@ Strategies 2 and 3 reuse `momentum_trend.features`, `data_quality` and `is_first
 - `fills`, `buys`, `sells`, `partial_fills`, `buy_unaffordable`, `skipped_missing_bar`, `final_decisions_not_filled`.
 - `notional_traded` = sum(shares x fill price), both sides. `turnover_two_sided_vs_mean_equity` = notional / mean close equity of the period (halve for one-way).
 - Exposure = 1 - cash_weight per close snapshot: mean, min, max, sessions fully in cash; holdings count mean and max. If a snapshot has a null cash weight these are `None` with a reason, not approximated.
-- Not computed, and labelled in `unavailable_metrics`: `gross_return`, `annualized_return`, `risk_adjusted_ratios`, `benchmark_relative`, `per_trade_pnl`, `intraday_drawdown`, `total_return_with_dividend_signals`. Reason: the logs or conventions needed do not exist, and no proxy was invented.
+- Not computed, and labelled in `unavailable_metrics`: `gross_return`, `annualized_return`, `risk_adjusted_ratios`, `benchmark_relative` (per run; see Paired comparisons for the period differences), `per_trade_pnl`, `intraday_drawdown`, `total_return_with_dividend_signals`. Reason: the logs or conventions needed do not exist, and no proxy was invented.
 
 ### Partitions and holdout safeguards
 - Chronological, contiguous train / validation / holdout blocks of the effective run calendar (default 0.5 / 0.25 / 0.25, caller-overridable, never shuffled, each non-empty). Each (strategy, scenario) is one continuous run. A period's metrics are a slice of it, starting from the prior period's closing equity, so the period returns chain to the full-range return (tested).
@@ -104,5 +104,24 @@ Strategies 2 and 3 reuse `momentum_trend.features`, `data_quality` and `is_first
 - Synthetic fixtures only. Real-data behaviour, costs, survivorship and listing-history limits (see Data quality above) are unchanged and unresolved.
 - Period metrics from a single continuous run depend on the path before the period (positions carry over). They are not independent samples.
 - With the default fractions and a short calendar the train block can be entirely warm-up (all cash). That is a property of the 253-close window, not a result.
-- No annualisation, risk-adjusted or benchmark-relative figure exists. Comparing strategies still needs a separate, pre-registered decision rule that this harness does not provide.
+- No annualisation or risk-adjusted figure exists. The paired comparisons below report differences only; judging them needs the pre-registered decision rule template below, whose thresholds are not set.
 - The harness does not prove the evaluator's own rule is right (see the `reconcile` limits above).
+
+### Paired comparisons (`comparisons` in the result)
+Predeclared (candidate vs baseline) pairs, in `COMPARISON_PAIRS`: `momentum_top3_equal_nofilter`, `momentum_top3_equal_sma200` and `momentum_trend_v1` each vs `equal_weight_hold`, and `momentum_top3_equal_sma200` vs `momentum_top3_equal_nofilter` (isolates the SMA filter). For every cost scenario and each period (train, validation, holdout, full range), both runs come from the same scenario, bars and period dates (`ComparisonError` otherwise; there is no cross-scenario comparison). Differences are always candidate minus baseline:
+- `net_return_diff_pp` = (net_return_c - net_return_b) x 100 (percentage points); `end_equity_diff` in currency; `max_drawdown_diff_pp` = (mdd_c - mdd_b) x 100 (positive = deeper close-sampled drawdown); `fees_diff`; `turnover_diff` (two-sided notional / mean equity, as defined above); `exposure_mean_diff_pp` = (exposure_mean_c - exposure_mean_b) x 100.
+- Each run keeps its own path-continuous start equity for a period (prior period's closing equity), and both are reported (`candidate_start_equity`, `baseline_start_equity`). Return differences are per period; for validation and holdout `end_equity_diff` therefore also carries the earlier path. Period results are not independent samples.
+- A difference is `None` with a reason in `unavailable` if either input is `None` (for example exposure with a null cash weight, or turnover with zero mean equity). Nothing is approximated.
+- If a pair's candidate is in the experiment but its baseline is not, the pair is listed in `comparisons_unavailable` with a reason; no baseline is substituted. A pair whose candidate is absent is not reported.
+- Output is sorted by (candidate, baseline, scenario), never by performance. There is no ranking, winner, selection or tuning API (a test inspects the public names and output text). Every entry has a `comparison_sha256`, and all of them are bound into `experiment_sha256` through `identity.comparisons`.
+- Holdout discipline: train and validation comparisons sit under `development`, holdout and full range under `report_only`. `development_view` includes only the development comparisons. Tests rewrite holdout bars: development comparisons stay identical, while holdout comparisons and the experiment identity change.
+
+### Pre-registration template for real historical results (not yet filled in; no real data exists)
+A maintainer must fill and freeze this before any real-data run. Every threshold below is a placeholder and no pass or fail may be claimed without it.
+- Data source, licence basis (free-only), universe and its survivorship limits, cost ladder (transparent, caller-supplied), date range, partition fractions and cost scenarios: `TBD — maintainer pre-registration required`.
+- Primary comparison: net return vs equal-weight buy-and-hold (`equal_weight_hold`) after the same cost assumptions, for `momentum_trend_v1` and the other momentum variants, per cost scenario.
+- Secondary comparisons: SMA filter ablation (`sma200` vs `nofilter`), max drawdown, turnover, exposure, fees, and stability across time blocks and across cost scenarios.
+- Required evidence before any positive conclusion: the holdout is opened exactly once, only after every decision, parameter and threshold is frozen; enough observations and trades (minimum count: `TBD — maintainer pre-registration required`); robustness across periods and assets (not one asset or one block); sensitivity across a transparent cost ladder.
+- Explicit reject conditions (each threshold `TBD — maintainer pre-registration required`): material underperformance vs the passive baseline; excessive drawdown; excessive turnover; unstable results across blocks or assets; performance that disappears under modest costs.
+- Thresholds: net-return margin, drawdown limit, turnover limit, minimum trades, stability criterion, cost-ladder levels: all `TBD — maintainer pre-registration required`.
+- Synthetic tests validate mechanics only. They cannot establish a strategy edge, and no output of this repository so far is evidence of profitability.

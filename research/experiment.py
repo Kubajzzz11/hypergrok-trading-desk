@@ -32,6 +32,10 @@ class LookAheadError(ExperimentError):
     """A strategy was given, or its decisions depend on, data dated after the decision date."""
 
 
+class ComparisonError(ExperimentError):
+    """Two runs cannot be compared pairwise (different scenario, bars, period or identical strategy)."""
+
+
 PARTITION_NAMES = ("train", "validation", "holdout")
 DEFAULT_FRACTIONS = ("0.5", "0.25", "0.25")
 
@@ -201,11 +205,19 @@ UNAVAILABLE_METRICS = {
                     "path; compare the caller-supplied zero-cost scenario instead",
     "annualized_return": "not computed: no annualisation convention is defined for this calendar",
     "risk_adjusted_ratios": "not computed: no annualisation or risk-free assumption is defined",
-    "benchmark_relative": "not computed: every strategy is reported as its own run; no excess-return metric exists",
+    "benchmark_relative": "not computed per run, and no annualised or risk-adjusted excess return exists; only the "
+                          "paired period differences in `comparisons` are reported",
     "per_trade_pnl": "not computed: the logs record fills, not matched round trips",
     "intraday_drawdown": "not available: daily bars; drawdown is sampled at closes only",
     "total_return_with_dividend_signals": "not available: signals use price-only closes; dividends are paid to cash",
 }
+
+
+# (candidate, baseline) pairs, predeclared. Differences are always candidate minus baseline, never ranked.
+COMPARISON_PAIRS = (("momentum_top3_equal_nofilter", "equal_weight_hold"),
+                    ("momentum_top3_equal_sma200", "equal_weight_hold"),
+                    ("momentum_trend_v1", "equal_weight_hold"),
+                    ("momentum_top3_equal_sma200", "momentum_top3_equal_nofilter"))
 
 
 def canonical_fraction(f):
@@ -222,6 +234,9 @@ def development_view(result):
     return {"schema_version": result["schema_version"],
             "partitions": {n: result["partitions"][n] for n in ("train", "validation")},
             "runs": [{k: r[k] for k in keep} for r in result["runs"]],
+            "comparisons": [{"candidate_id": c["candidate_id"], "baseline_id": c["baseline_id"],
+                             "cost_scenario": c["cost_scenario"], "development": c["development"]}
+                            for c in result["comparisons"]],
             "unavailable_metrics": result["unavailable_metrics"], "notice": result["notice"]}
 
 
@@ -284,6 +299,83 @@ def period_metrics(result, period_dates, reference_equity):
             **expo, "exposure_unavailable_reason": reason,
             "holdings_mean": Decimal(sum(held)) / len(held), "holdings_max": max(held),
         }
+
+
+def compare_periods(cand, base):
+    """Candidate-minus-baseline differences for one period of two runs under the same scenario and period dates.
+
+    Each run keeps its own path-continuous start equity for the period (its prior period's closing equity); both are
+    reported, so a later period's end_equity_diff mixes the path before the period and the period itself.
+
+    net_return_diff_pp = (net_return_c - net_return_b) * 100; end_equity_diff in currency; max_drawdown_diff_pp =
+    (mdd_c - mdd_b) * 100 (positive = deeper drawdown than the baseline); fees_diff = fees_c - fees_b;
+    turnover_diff = turnover_c - turnover_b (two-sided notional / mean equity); exposure_mean_diff_pp =
+    (exposure_mean_c - exposure_mean_b) * 100. A difference is None with a reason if either input is None.
+    """
+    for k in ("first_date", "last_date", "sessions"):
+        if cand[k] != base[k]:
+            raise ComparisonError(f"periods differ in {k}: {cand[k]!r} vs {base[k]!r}")
+    unavailable = {}
+    with localcontext() as ctx:
+        ctx.prec = 50
+
+        def diff(name, a, b, scale=1, why=None):
+            if a is None or b is None:
+                who = "candidate" if a is None else "baseline"
+                unavailable[name] = f"{who} input is None" + (f": {why[who]}" if why and why[who] else "")
+                return None
+            return (a - b) * scale
+        why = {"candidate": cand["exposure_unavailable_reason"], "baseline": base["exposure_unavailable_reason"]}
+        out = {"first_date": cand["first_date"], "last_date": cand["last_date"], "sessions": cand["sessions"],
+               "candidate_start_equity": cand["start_equity"], "baseline_start_equity": base["start_equity"],
+               "net_return_diff_pp": diff("net_return_diff_pp", cand["net_return"], base["net_return"], 100),
+               "end_equity_diff": diff("end_equity_diff", cand["end_equity"], base["end_equity"]),
+               "max_drawdown_diff_pp": diff("max_drawdown_diff_pp", cand["max_drawdown_close_sampled"],
+                                            base["max_drawdown_close_sampled"], 100),
+               "fees_diff": diff("fees_diff", cand["fees_paid"], base["fees_paid"]),
+               "turnover_diff": diff("turnover_diff", cand["turnover_two_sided_vs_mean_equity"],
+                                     base["turnover_two_sided_vs_mean_equity"]),
+               "exposure_mean_diff_pp": diff("exposure_mean_diff_pp", cand["exposure_mean"], base["exposure_mean"],
+                                             100, why)}
+    out["unavailable"] = unavailable
+    return out
+
+
+def compare_runs(cand, base):
+    """Paired comparison of two experiment runs: same cost scenario, same bars, same period boundaries."""
+    if cand["cost_scenario"] != base["cost_scenario"]:
+        raise ComparisonError("runs are from different cost scenarios; cross-scenario comparison is not allowed")
+    if cand["bars_sha256"] != base["bars_sha256"]:
+        raise ComparisonError("runs were made on different bars")
+    if cand["strategy_id"] == base["strategy_id"]:
+        raise ComparisonError("a strategy is not compared with itself")
+    dev = {n: compare_periods(cand["development"][n], base["development"][n]) for n in ("train", "validation")}
+    rep = {n: compare_periods(cand["report_only"][n], base["report_only"][n]) for n in ("holdout", "full_range")}
+    entry = {"candidate_id": cand["strategy_id"], "baseline_id": base["strategy_id"],
+             "cost_scenario": cand["cost_scenario"], "candidate_run_sha256": cand["run_sha256"],
+             "baseline_run_sha256": base["run_sha256"], "development": dev, "report_only": rep}
+    entry["comparison_sha256"] = ps.log_hash(entry)
+    return entry
+
+
+def paired_comparisons(runs):
+    """Every predeclared pair under every scenario, sorted by (candidate, baseline, scenario); no ranking.
+
+    A pair whose candidate is present but baseline is not is listed in the second return value with a reason.
+    """
+    by = {(r["strategy_id"], r["cost_scenario"]): r for r in runs}
+    ids = {k[0] for k in by}
+    scenarios = sorted({k[1] for k in by})
+    comps, missing = [], []
+    for c, b in sorted(COMPARISON_PAIRS):
+        if c not in ids:
+            continue
+        if b not in ids:
+            missing.append({"candidate_id": c, "baseline_id": b,
+                            "reason": f"baseline {b} is not in this experiment; nothing was substituted"})
+            continue
+        comps.extend(compare_runs(by[(c, s)], by[(b, s)]) for s in scenarios)
+    return comps, missing
 
 
 def _scenarios(cost_scenarios):
@@ -400,12 +492,17 @@ def run_experiment(bars, initial_cash, cost_scenarios, specs=None, start=None, e
                          "development": {"train": pm["train"], "validation": pm["validation"]},
                          "report_only": {"holdout": pm["holdout"],
                                          "full_range": period_metrics(result, expected, cash)}})
+        comps, comps_missing = paired_comparisons(runs)
         identity = {"schema": schema, "bars_sha256": bars_sha, "universe": universe, "initial_cash": cash,
                     "range": rng, "partitions": {"fractions": frac, "periods": part_info},
                     "cost_ladder": {n: {"fee_bps": ps.D(c.fee_bps), "spread_bps": ps.D(c.spread_bps),
                                         "slippage_bps": ps.D(c.slippage_bps)} for n, c in scenarios},
                     "strategies": [{"id": s.id, "version": s.version, "params": dict(s.params)} for s in specs],
-                    "runs": [[r["strategy_id"], r["cost_scenario"], r["run_sha256"]] for r in runs]}
+                    "runs": [[r["strategy_id"], r["cost_scenario"], r["run_sha256"]] for r in runs],
+                    "comparisons": [[c["candidate_id"], c["baseline_id"], c["cost_scenario"], c["comparison_sha256"]]
+                                    for c in comps],
+                    "comparisons_unavailable": comps_missing}
         return {"schema_version": EXPERIMENT_SCHEMA_VERSION, "identity": identity, "partitions": part_info,
-                "experiment_sha256": ps.log_hash(identity), "runs": runs,
+                "experiment_sha256": ps.log_hash(identity), "runs": runs, "comparisons": comps,
+                "comparisons_unavailable": comps_missing,
                 "unavailable_metrics": dict(UNAVAILABLE_METRICS), "notice": NOTICE}
